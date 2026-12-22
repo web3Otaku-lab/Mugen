@@ -1,13 +1,15 @@
 // ============================================================
 //  bot.js — command router + all commands.
 //  M1: /slip (text → slip → booking code button)
-//  M2: /code (read any slip) · /merge · /cut · /build (target odds)
-//  The engine (parser + sportybet) does the actual work.
+//  M2: /code · /merge · /cut · /build (target odds + date windows)
+//  M3: model-scored slips · /swap · /stats (math brain)
+//  The engine (parser + sportybet + model) does the actual work.
 // ============================================================
 'use strict';
 
 const { fetchFixtures, createBooking, readBooking } = require('./sportybet');
 const { resolveSlip } = require('./parser');
+const model = require('./model');
 
 const REGION = 'ng'; // default; /region comes later
 const FIXTURES_TTL = 300_000; // 5 min — be nice to upstream
@@ -47,6 +49,7 @@ async function getEvents(region) {
 // ---------- state ----------
 const pending = new Map(); // slipId -> {selections, region, n, odds, created}
 const lastSlipAt = new Map(); // chatId -> ts
+const bookedLog = []; // session history for /stats
 let lastBookingAt = 0;
 
 // ---------- helpers ----------
@@ -91,6 +94,33 @@ async function gateBooking() {
 }
 
 function round2(x) { return Math.round(x * 100) / 100; }
+const pct = (x) => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(1)}%`;
+const pp = (x) => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(1)}pp`;
+
+// ---------- date windows (Africa/Lagos, UTC+1, no DST) ----------
+const WAT_OFFSET_MS = 3600_000;
+
+function lagosDayStart(ts) {
+  const d = new Date(ts + WAT_OFFSET_MS);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - WAT_OFFSET_MS;
+}
+
+function windowRange(win, now = Date.now()) {
+  const DAY = 86400_000;
+  const dayStart = lagosDayStart(now);
+  switch (win) {
+    case 'today': return [now, dayStart + DAY];
+    case 'tomorrow': return [dayStart + DAY, dayStart + 2 * DAY];
+    case 'tonight': {
+      const until2am = dayStart + 2 * 3600_000;
+      return [now, now < until2am ? until2am : dayStart + DAY + 2 * 3600_000];
+    }
+    case 'week': return [now, now + 7 * DAY];
+    default: return null;
+  }
+}
+
+const WIN_WORDS = ['today', 'tomorrow', 'tonight', 'week'];
 
 // ---------- messages ----------
 const HELP = `🧠 <b>MUGEN</b> — your personal slip assistant
@@ -99,12 +129,17 @@ const HELP = `🧠 <b>MUGEN</b> — your personal slip assistant
 Send text (or <code>/slip</code>):
 <code>Inter win
 Inter vs Lazio over 2.5</code>
+<code>/build 1000</code> — slip with combined odds ≥ target
+<code>/build 50 today</code> · <code>/build 100 tomorrow</code> · <code>/build 20 tonight</code> · <code>/build 300 week</code> — only games in that window
 
 <b>Surgery on existing codes</b>
 <code>/code ABC123</code> — inspect a booking code
 <code>/merge ABC123 DEF456</code> — combine slips
 <code>/cut ABC123 2 5</code> — drop legs #2 and #5
-<code>/build 1000</code> — generate a slip with combined odds ≥ target
+<code>/swap ABC123</code> — score every leg, replace the worst one (shows the math)
+
+<b>Brain</b>
+<code>/stats</code> — model health, market margins, today's best edges
 
 <b>Other</b>
 <code>/status</code> — engine health
@@ -122,13 +157,14 @@ function statusText() {
 uptime: ${h}h ${m}m
 fixtures: ${fresh ? `fresh (${mins}m ago) · ${cache.events.length} events` : mins != null ? `stale (${mins}m old)` : 'cold — none loaded yet'}
 pending slips: ${pending.size}
+booked this session: ${bookedLog.length}
 region: ${REGION.toUpperCase()}`;
 }
 
 // ============================================================
-//  /slip — text → slip → booking button
+//  /slip — text → slip → booking button (model-scored)
 // ============================================================
-function composeSlip(slip) {
+function composeSlip(slip, events = null) {
   const resolved = slip.legs.filter((l) => l.status === 'resolved');
   const lines = [];
 
@@ -144,12 +180,20 @@ function composeSlip(slip) {
     return { text: lines.join('\n'), keyboard: null };
   }
 
+  // model scoring (M3) — needs the fixtures for fits
+  const scores = events ? model.scoreSlipLegs(slip.legs, events) : slip.legs.map(() => null);
+  const flags = events ? model.correlationFlags(slip.legs) : [];
+  const center = events ? model.boardCenter(events) : 0;
+  let valueLegs = 0;
+  scores.forEach((s) => { if (s && s.family !== 'ANCHOR' && s.edge > 0.005 && s.evPct > 0) valueLegs++; });
+
   lines.push(`🎯 <b>Your slip</b> — ${resolved.length}/${slip.totalCount} matched`);
   if (slip.combinedOdds) lines.push(`Combined odds: <b>${slip.combinedOdds.toFixed(2)}</b>`);
   lines.push('');
 
   let shown = 0;
-  for (const l of slip.legs) {
+  for (let i = 0; i < slip.legs.length; i++) {
+    const l = slip.legs[i];
     if (l.status === 'resolved') {
       const kick = l.kickoff ? ` · ${fmtKick(l.kickoff)}` : '';
       const tour = l.tournament ? `<i>${esc(l.tournament)}${esc(kick)}</i>\n` : '';
@@ -158,6 +202,12 @@ function composeSlip(slip) {
       lines.push(`${num(shown)} <b>${esc(l.home)} vs ${esc(l.away)}</b>`);
       if (tour) lines.push(tour.trimEnd());
       lines.push(`→ ${esc(l.pickLabel)} @${l.odds}${wrote}`);
+      const s = scores[i];
+      if (s && s.family !== 'ANCHOR' && Math.abs(s.edge) > 0.01) {
+        const rel = Math.abs(s.bias - center);
+        const tension = rel >= 0.04 ? ` · event tension ${pp(s.bias - center)}` : '';
+        lines.push(`   <i>model ${(s.modelP * 100).toFixed(1)}% vs fair ${(s.fairP * 100).toFixed(1)}% → ${pp(s.edge)}${tension} · EV ${pct(s.evPct)}</i>`);
+      }
       lines.push('');
       shown++;
     } else if (l.status !== 'manual') {
@@ -165,6 +215,17 @@ function composeSlip(slip) {
       lines.push(`<i>“${esc(l.raw)}”</i>`);
       lines.push('');
     }
+  }
+
+  if (events && resolved.length) {
+    const val = valueLegs
+      ? `⚡ value legs: <b>${valueLegs}/${resolved.length}</b> (model finds mispricing)`
+      : `fair pricing only — no positive edges in this slip`;
+    lines.push(`<i>${val} · NB goals model, anchored on 1X2</i>`);
+  }
+  if (flags.length) {
+    lines.push('', `⚠️ <b>correlation</b>:`);
+    for (const f of flags.slice(0, 4)) lines.push(`• ${esc(f)}`);
   }
 
   let text = lines.join('\n').trim();
@@ -206,8 +267,9 @@ async function onSlip(rawText, chatId, tg) {
   await tg.typing(chatId);
 
   let slip;
+  let events = null;
   try {
-    const events = await getEvents(REGION);
+    events = await getEvents(REGION);
     slip = resolveSlip(text, events);
   } catch (err) {
     console.error('parse upstream:', err.message);
@@ -215,7 +277,7 @@ async function onSlip(rawText, chatId, tg) {
     slip.upstreamError = err.friendly || 'Live data unavailable right now.';
   }
 
-  const { text: msg, keyboard } = composeSlip(slip);
+  const { text: msg, keyboard } = composeSlip(slip, events);
   const resolved = slip.legs.filter((l) => l.status === 'resolved').length;
   if (!slip.manual && resolved === 0) {
     await tg.sendMessage(chatId, `${msg}\n\n💡 Tip: check team spellings, or add the opponent (<code>TeamA vs TeamB</code>).`, { parse_mode: 'HTML' });
@@ -225,7 +287,7 @@ async function onSlip(rawText, chatId, tg) {
 }
 
 // ============================================================
-//  booking button (shared by /slip and /build)
+//  booking button (shared by /slip, /build, /swap)
 // ============================================================
 async function onBook(slipId, cbq, tg) {
   const item = pending.get(slipId);
@@ -254,6 +316,8 @@ async function onBook(slipId, cbq, tg) {
 // shared "here's your code" reply
 async function sendBooked(chatId, tg, data, nLegs, combinedStr, notes = []) {
   const url = String(data.shareURL || `https://www.sportybet.com/${REGION}/?shareCode=${data.shareCode}`).replace(/^http:\/\//i, 'https://');
+  bookedLog.push({ n: nLegs, combined: combinedStr, ts: Date.now() });
+  if (bookedLog.length > 200) bookedLog.shift();
   const lines = [`✅ <b>New code: <code>${esc(data.shareCode)}</code></b>`];
   lines.push(`${nLegs} leg${nLegs === 1 ? '' : 's'}${combinedStr ? ` · combined ${esc(combinedStr)}` : ''}`);
   if (data.deadline) lines.push(`expires ${fmtKick(data.deadline)}`);
@@ -267,7 +331,6 @@ async function sendBooked(chatId, tg, data, nLegs, combinedStr, notes = []) {
 // ============================================================
 //  /code — read + display any booking code
 // ============================================================
-// Pair ticket.selections with display data from outcomes[]
 function legPairs(data) {
   const sels = (data.ticket && data.ticket.selections) || [];
   const outs = data.outcomes || [];
@@ -297,6 +360,10 @@ function combinedFrom(pairs) {
   return all && pairs.length ? round2(p) : null;
 }
 
+function tourName(ev) {
+  return (ev && ev.sport && ev.sport.category && ev.sport.category.tournament && ev.sport.category.tournament.name) || null;
+}
+
 function describeCode(data, code) {
   const pairs = legPairs(data);
   const combined = combinedFrom(pairs);
@@ -309,19 +376,18 @@ function describeCode(data, code) {
 
   pairs.slice(0, 18).forEach(({ ev, mkt, outc }, i) => {
     const teams = ev ? `<b>${esc(ev.homeTeamName)} vs ${esc(ev.awayTeamName)}</b>` : '<b>?</b>';
-    const tour = ev && ev.sport && ev.sport.category && ev.sport.category.tournament
-      ? esc(ev.sport.category.tournament.name) : '';
+    const tour = tourName(ev);
     const kick = ev ? ` · ${fmtKick(ev.estimateStartTime)}` : '';
     const pick = mkt && outc ? `${esc(outc.desc)} (${esc(mkt.desc)})` : '';
     const odds = outc && outc.odds ? ` @${outc.odds}` : '';
     lines.push(`${num(i)} ${teams}`);
-    if (tour || kick) lines.push(`<i>${tour}${esc(kick)}</i>`);
+    if (tour || kick) lines.push(`<i>${esc(tour || '')}${esc(kick)}</i>`);
     if (pick) lines.push(`→ ${pick}${odds}`);
     lines.push('');
   });
   if (pairs.length > 18) lines.push(`… +${pairs.length - 18} more legs`);
 
-  lines.push(`💡 <code>/merge A B</code> · <code>/cut ${esc(code)} 2</code> · <code>/build 1000</code>`);
+  lines.push(`💡 <code>/merge A B</code> · <code>/cut ${esc(code)} 2</code> · <code>/swap ${esc(code)}</code> · <code>/build 1000</code>`);
   let text = lines.join('\n');
   if (text.length > MAX_MSG) text = text.slice(0, MAX_MSG - 20) + '\n…';
   return text;
@@ -354,8 +420,7 @@ function combineSelections(codeResults) {
     for (const { sel, outc } of pairs) {
       const key = `${sel.eventId}|${sel.marketId}|${sel.specifier || ''}|${sel.outcomeId}`;
       // exact duplicates only — SportyBet allows multiple different
-      // picks on the same match (their own codes do it), so no
-      // one-per-event rule here.
+      // picks on the same match (their own codes do it).
       if (seen.has(key)) { dropped.push({ sel, why: 'duplicate pick' }); continue; }
       if (kept.length >= MAX_LEGS) { dropped.push({ sel, why: '50-leg cap' }); continue; }
       seen.add(key);
@@ -385,7 +450,7 @@ async function onMerge(rawArgs, chatId, tg) {
     }
     const { kept, dropped, combined } = combineSelections(results);
     if (!kept.length) {
-      return tg.sendMessage(chatId, 'Nothing to merge — every pick was a duplicate or conflict.');
+      return tg.sendMessage(chatId, 'Nothing to merge — every pick was a duplicate.');
     }
 
     await gateBooking();
@@ -398,7 +463,6 @@ async function onMerge(rawArgs, chatId, tg) {
       for (const d of dropped) byWhy[d.why] = (byWhy[d.why] || 0) + 1;
       notes.push(`skipped ${dropped.length}: ` + Object.entries(byWhy).map(([w, n]) => `${n} ${w}`).join(', '));
     }
-    if (kept.length < uniq.length * 1) { /* nothing extra */ }
     await sendBooked(chatId, tg, data, kept.length, combined ? String(combined) : null, notes);
   } catch (err) {
     console.error('merge failed:', err.message);
@@ -444,62 +508,20 @@ async function onCut(rawArgs, chatId, tg) {
 }
 
 // ============================================================
-//  /build — generate a slip hitting a target combined odds
-//  v1 heuristic: safest favorites first, one per match,
-//  spread across tournaments. M3 swaps this for the model.
+//  /build — model-ranked slip hitting a target combined odds
 // ============================================================
-function pickFavorites(events) {
-  const cands = [];
-  for (const ev of events) {
-    const m = (ev.markets || []).find((m) => /^1x2$/i.test(m.desc) && !/2up/i.test(m.desc));
-    if (!m) continue;
-    const outs = (m.outcomes || []).filter((o) => o.odds && Number(o.isActive ?? 1) !== 0);
-    if (!outs.length) continue;
-    const fav = outs.reduce((a, b) => (parseFloat(a.odds) <= parseFloat(b.odds) ? a : b));
-    const odds = parseFloat(fav.odds);
-    // Real-pick band: skip dead favorites (<1.40) and coin flips (>3.60)
-    if (!Number.isFinite(odds) || odds < 1.4 || odds > 3.6) continue;
-    cands.push({ ev, fav, odds, tour: ev.tournament || 'Other' });
-  }
-  // LONGEST first: fewer legs to hit the target = less compounded
-  // bookmaker margin = better true probability (the anti-stacking rule)
-  cands.sort((a, b) => b.odds - a.odds || a.ev.estimateStartTime - b.ev.estimateStartTime);
-  return cands;
-}
-
-function composeToTarget(cands, target, maxLegs) {
-  const cap = Math.min(MAX_LEGS, maxLegs || MAX_LEGS);
-  const tourCount = new Map();
-  const chosen = [];
-  let product = 1;
-
-  const tryPick = (c, enforceCap) => {
-    if (chosen.length >= cap) return false;
-    if (enforceCap && (tourCount.get(c.tour) || 0) >= 8) return false;
-    chosen.push(c);
-    tourCount.set(c.tour, (tourCount.get(c.tour) || 0) + 1);
-    product *= c.odds;
-    return true;
-  };
-
-  // pass 1: diversity cap per tournament; pass 2: ignore it if short
-  for (const pass of [true, false]) {
-    for (const c of cands) {
-      if (product >= target || chosen.length >= cap) break;
-      if (chosen.includes(c)) continue;
-      tryPick(c, pass);
-    }
-    if (product >= target) break;
-  }
-  return { chosen, product: round2(product), reached: product >= target };
-}
-
 async function onBuild(rawArgs, chatId, tg) {
-  const tokens = String(rawArgs || '').trim().split(/[\s,]+/).filter(Boolean);
-  const target = parseFloat((tokens[0] || '').replace(/[^\d.]/g, ''));
-  const maxLegs = parseInt(tokens[1], 10);
+  const rawTokens = String(rawArgs || '').trim().toLowerCase().split(/[\s,]+/).filter(Boolean);
+  const win = rawTokens.find((t) => WIN_WORDS.includes(t)) || null;
+  const numTokens = rawTokens.filter((t) => /^\d+(\.\d+)?$/.test(t));
+  const target = parseFloat(numTokens[0]);
+  const maxLegs = parseInt(numTokens[1], 10);
   if (!Number.isFinite(target) || target < 1.05 || target > 100000) {
-    return tg.sendMessage(chatId, 'Usage: <code>/build 1000</code> (target combined odds)\noptional: <code>/build 50 8</code> = target 50, max 8 legs', { parse_mode: 'HTML' });
+    return tg.sendMessage(chatId,
+      'Usage: <code>/build 1000</code> — target combined odds\n' +
+      'window: <code>/build 50 today</code> · <code>/build 100 tomorrow</code> · <code>/build 20 tonight</code> · <code>/build 300 week</code>\n' +
+      'cap legs: <code>/build 50 8</code> (target 50, max 8 legs)',
+      { parse_mode: 'HTML' });
   }
   if (Number.isFinite(maxLegs) && (maxLegs < 2 || maxLegs > MAX_LEGS)) {
     return tg.sendMessage(chatId, 'Legs must be between 2 and 50.');
@@ -509,28 +531,93 @@ async function onBuild(rawArgs, chatId, tg) {
 
   try {
     const events = await getEvents(REGION);
-    const cands = pickFavorites(events);
-    if (!cands.length) return tg.sendMessage(chatId, 'No suitable fixtures found right now — try again later.');
 
-    const { chosen, product, reached } = composeToTarget(cands, target, maxLegs);
+    // date window: today / tomorrow / tonight (until 02:00) / week (7 days)
+    let pool = events;
+    if (win) {
+      const range = windowRange(win);
+      pool = events.filter((e) => {
+        const t = Number(e.estimateStartTime);
+        return Number.isFinite(t) && t >= range[0] && t < range[1];
+      });
+      if (!pool.length) {
+        return tg.sendMessage(chatId,
+          `No upcoming games ${win === 'week' ? 'in the next7 days' : win === 'tonight' ? 'tonight' : `on ${win}`} — try another window (today / tomorrow / tonight / week).`);
+      }
+    }
+
+    const cands = model.buildCandidates(pool);
+    if (!cands.length) {
+      return tg.sendMessage(chatId, `No suitable fixtures found${win ? ` for ${win}` : ''} — try${win ? ' a different window or' : ''} again later.`);
+    }
+
+    // round-robin across market families so a slip isn't all one
+    // market type — best of each family first, then second-best…
+    const groups = new Map();
+    for (const c of cands) {
+      const f = c.p.family;
+      if (!groups.has(f)) groups.set(f, []);
+      groups.get(f).push(c);
+    }
+    const famKeys = [...groups.keys()].sort(
+      (a, b) => (groups.get(b)[0] ? groups.get(b)[0].score : 0) - (groups.get(a)[0] ? groups.get(a)[0].score : 0)
+    );
+    const seq = [];
+    let added = true;
+    while (added) {
+      added = false;
+      for (const k of famKeys) {
+        const g = groups.get(k);
+        if (g.length) { seq.push(g.shift()); added = true; }
+      }
+    }
+
+    // compose to target: best value first, one per match, tournament diversity
+    const cap = Math.min(MAX_LEGS, maxLegs || MAX_LEGS);
+    const tourCount = new Map();
+    const usedEvents = new Set();
+    const chosen = [];
+    let product = 1;
+    const tryPass = (enforceTourCap) => {
+      for (const c of seq) {
+        if (product >= target || chosen.length >= cap) break;
+        if (usedEvents.has(c.ev.eventId)) continue;
+        if (enforceTourCap && (tourCount.get(c.ev.tournament || 'Other') || 0) >= 8) continue;
+        chosen.push(c);
+        usedEvents.add(c.ev.eventId);
+        tourCount.set(c.ev.tournament || 'Other', (tourCount.get(c.ev.tournament || 'Other') || 0) + 1);
+        product *= c.p.odds;
+      }
+    };
+    tryPass(true);
+    if (product < target) tryPass(false);
+    const reached = product >= target;
     if (!chosen.length) return tg.sendMessage(chatId, 'Could not compose a slip from current fixtures.');
 
+    const noEdgeNote = cands[0].score <= 0.005;
+
     const legs = chosen.map((c) => {
-      const side = c.fav.desc === 'Home' ? c.ev.homeTeamName
-        : c.fav.desc === 'Away' ? c.ev.awayTeamName
-        : null;
+      const { ev, p } = c;
+      let pickLabel;
+      if (p.family === 'ANCHOR') {
+        if (/^home$/i.test(p.outcomeDesc)) pickLabel = `${ev.homeTeamName} to win`;
+        else if (/^away$/i.test(p.outcomeDesc)) pickLabel = `${ev.awayTeamName} to win`;
+        else pickLabel = p.outcomeDesc; // Draw, Home or Draw, etc.
+      } else {
+        pickLabel = p.outcomeDesc; // Over 2.5, Odd, Over 2.5 & Yes…
+      }
       return {
         status: 'resolved',
-        eventId: c.ev.eventId,
-        home: c.ev.homeTeamName,
-        away: c.ev.awayTeamName,
-        kickoff: c.ev.estimateStartTime,
-        tournament: c.tour,
-        marketId: 1,
-        outcomeId: c.fav.id,
-        specifier: null,
-        pickLabel: side ? `${side} to win` : 'Draw',
-        odds: c.odds,
+        eventId: ev.eventId,
+        home: ev.homeTeamName,
+        away: ev.awayTeamName,
+        kickoff: ev.estimateStartTime,
+        tournament: ev.tournament,
+        marketId: p.marketId,
+        outcomeId: p.outcomeId,
+        specifier: p.specifier,
+        pickLabel,
+        odds: p.odds,
         displayOdds: null,
       };
     });
@@ -543,11 +630,218 @@ async function onBuild(rawArgs, chatId, tg) {
       manual: false,
     };
 
-    const { text, keyboard } = composeSlip(slip);
-    const header = `🤖 <b>MUGEN build</b> — target ≥ ${target}${reached ? '' : ` ⚠️ best effort ${product}`}\n\n`;
+    const { text, keyboard } = composeSlip(slip, events);
+    const kicks = legs.map((l) => Number(l.kickoff)).filter(Number.isFinite).sort((a, b) => a - b);
+    const span = kicks.length
+      ? `🗓 ${esc(fmtKick(kicks[0]))} → ${esc(fmtKick(kicks[kicks.length - 1]))}\n`
+      : '';
+    const note = noEdgeNote ? `⚠️ no positive edges in window — built from strongest fair picks\n` : '';
+    const header = `🤖 <b>MUGEN build</b> — target ≥ ${target}${win ? ` · ${win}` : ''}${reached ? '' : ` ⚠️ best effort ${round2(product)}`}\n${span}${note}\n`;
     await tg.sendMessage(chatId, header + text, keyboard ? { reply_markup: keyboard } : {});
   } catch (err) {
     console.error('build failed:', err.message);
+    await tg.sendMessage(chatId, `⚠️ ${esc(err.friendly || err.message)}`);
+  }
+}
+
+// ============================================================
+//  /swap — score every leg, replace the worst, show the math
+// ============================================================
+function pairToLeg({ sel, ev, mkt, outc }) {
+  return {
+    status: 'resolved',
+    eventId: sel.eventId,
+    home: ev ? ev.homeTeamName : '?',
+    away: ev ? ev.awayTeamName : '?',
+    kickoff: ev ? ev.estimateStartTime : null,
+    tournament: ev ? tourName(ev) || ev.tournament : null,
+    marketId: sel.marketId,
+    outcomeId: sel.outcomeId,
+    specifier: sel.specifier || null,
+    pickLabel: outc ? outc.desc : (mkt ? mkt.desc : '?'),
+    odds: outc ? parseFloat(outc.odds) : null,
+    displayOdds: null,
+  };
+}
+
+async function onSwap(rawArgs, chatId, tg) {
+  const code = String(rawArgs || '').trim().split(/\s+/)[0] || '';
+  if (!code) return tg.sendMessage(chatId, 'Usage: <code>/swap ABC123</code>', { parse_mode: 'HTML' });
+  if (!cooldown(chatId)) return;
+  await tg.typing(chatId);
+
+  try {
+    const data = await readBooking(code, { region: REGION });
+    const events = await getEvents(REGION);
+    const pairs = legPairs(data);
+    if (!pairs.length) return tg.sendMessage(chatId, 'That code has no legs.');
+
+    const legs = pairs.map(pairToLeg);
+    const scores = model.scoreSlipLegs(legs, events);
+    const center = model.boardCenter(events);
+    const evById = new Map(events.map((e) => [e.eventId, e]));
+    const slipEvents = new Set(legs.map((l) => l.eventId));
+
+    // score summary (visible math)
+    const lines = [];
+    lines.push(`🔁 <b>Swap analysis</b> — <code>${esc(code.toUpperCase())}</code>`);
+    lines.push('');
+    let scorable = 0;
+    legs.forEach((l, i) => {
+      const s = scores[i];
+      const tag = num(i) + ` ${esc(l.pickLabel)} @${l.odds} — `;
+      if (!s) {
+        lines.push(tag + `<i>not in current fixtures (started?) — can't score</i>`);
+      } else {
+        scorable++;
+        if (s.family === 'ANCHOR') {
+          lines.push(tag + `<i>fair by anchor (edge0.0pp)</i>`);
+        } else {
+          const rel = Math.abs(s.bias - center);
+          const tension = rel >= 0.04 ? ` · event tension ${pp(s.bias - center)}` : '';
+          lines.push(tag + `${pp(s.edge)}${tension} · model ${(s.modelP * 100).toFixed(1)}% vs fair ${(s.fairP * 100).toFixed(1)}% · EV ${pct(s.evPct)}`);
+        }
+      }
+    });
+
+    // pick the swap target: worst bias-adjusted edge; if all fair →
+    // weakest-conviction anchor
+    let targetIdx = -1, targetScore = null, worstEdge = Infinity;
+    legs.forEach((l, i) => {
+      const s = scores[i];
+      if (!s) return;
+      if (s.family !== 'ANCHOR' && s.edgeAdj < worstEdge) { worstEdge = s.edgeAdj; targetIdx = i; targetScore = s; }
+    });
+    let needEdge;
+    if (targetIdx >= 0) {
+      needEdge = Math.max(0.005, worstEdge + 0.02);
+    } else {
+      // all anchors / fair: target the weakest conviction anchor
+      let worstConv = Infinity;
+      legs.forEach((l, i) => {
+        const s = scores[i];
+        if (s && s.family === 'ANCHOR' && s.modelP < worstConv) { worstConv = s.modelP; targetIdx = i; targetScore = s; }
+      });
+      needEdge = 0.02;
+    }
+    if (targetIdx < 0) {
+      return tg.sendMessage(chatId, lines.join('\n') + '\n\n⚠️ Not enough data to score this slip (matches may have started).');
+    }
+
+    // search replacements: same family first, any family second.
+    // Only trust events without extreme anchor-tension.
+    const orig = legs[targetIdx];
+    const origOdds = orig.odds || 2;
+    const search = (sameFamilyOnly) => {
+      let best = null;
+      for (const ev of events) {
+        if (slipEvents.has(ev.eventId)) continue;
+        const sc = model.scoreEvent(ev);
+        if (Math.abs((sc.bias || 0) - center) > 0.05) continue; // level untrusted → EV untrusted
+        for (const p of sc.picks) {
+          if (p.family === 'ANCHOR') continue; // replacements must carry edge potential
+          if (sameFamilyOnly && targetScore && p.family !== targetScore.family) continue;
+          if (p.odds < origOdds * 0.7 || p.odds > origOdds * 1.45) continue;
+          if (p.edgeAdj < needEdge) continue;
+          if (p.evPct < 0.02) continue; // model's own EV must clear +2%
+          if (!best || p.edgeAdj > best.p.edgeAdj || (p.edgeAdj === best.p.edgeAdj && p.evPct > best.p.evPct)) {
+            best = { ev, p };
+          }
+        }
+      }
+      return best;
+    };
+    const replacement = search(true) || search(false);
+
+    if (!replacement) {
+      lines.push('');
+      lines.push(`🛡️ <b>No swap worth making.</b> Weakest leg is only ${targetScore && targetScore.family !== 'ANCHOR' ? pp(targetScore.edgeAdj) : 'fair'} off — no replacement clears +${(needEdge * 100).toFixed(1)}pp with positive EV. Not forcing it.`);
+      return tg.sendMessage(chatId, lines.join('\n'));
+    }
+
+    // build the swapped slip preview
+    const newLegs = legs.slice();
+    const { ev: rev, p: rp } = replacement;
+    let rLabel;
+    if (rp.family === 'ANCHOR') rLabel = rp.outcomeDesc;
+    else rLabel = rp.outcomeDesc;
+    newLegs[targetIdx] = {
+      status: 'resolved',
+      eventId: rev.eventId,
+      home: rev.homeTeamName,
+      away: rev.awayTeamName,
+      kickoff: rev.estimateStartTime,
+      tournament: rev.tournament,
+      marketId: rp.marketId,
+      outcomeId: rp.outcomeId,
+      specifier: rp.specifier,
+      pickLabel: rLabel,
+      odds: rp.odds,
+      displayOdds: null,
+    };
+    const combined = round2(newLegs.reduce((a, l) => a * (l.odds || 1), 1));
+    const oldCombined = round2(legs.reduce((a, l) => a * (l.odds || 1), 1));
+    const newSlip = { legs: newLegs, combinedOdds: combined, resolvedCount: newLegs.length, totalCount: newLegs.length, manual: false };
+
+    lines.push('');
+    lines.push(`<b>Proposed swap</b> (leg ${targetIdx + 1}):`);
+    lines.push(`❌ OUT: ${esc(orig.home)} vs ${esc(orig.away)} → ${esc(orig.pickLabel)} @${orig.odds} <i>(${targetScore && targetScore.family !== 'ANCHOR' ? pp(targetScore.edge) + ' edge' : 'fair, weakest conviction'})</i>`);
+    lines.push(`✅ IN: ${esc(rev.homeTeamName)} vs ${esc(rev.awayTeamName)} → ${esc(rLabel)} @${rp.odds} <i>(${pp(rp.edge)} edge · EV ${pct(rp.evPct)})</i>`);
+    lines.push(`Combined: ${oldCombined} → <b>${combined}</b>`);
+    lines.push('');
+
+    const { text, keyboard } = composeSlip(newSlip, events);
+    await tg.sendMessage(chatId, lines.join('\n') + '\n' + text, keyboard ? { reply_markup: keyboard } : {});
+  } catch (err) {
+    console.error('swap failed:', err.message);
+    await tg.sendMessage(chatId, `⚠️ ${esc(err.friendly || err.message)}`);
+  }
+}
+
+// ============================================================
+//  /stats — model health + board edges (honest about limits)
+// ============================================================
+async function onStats(chatId, tg) {
+  if (!cooldown(chatId)) return;
+  await tg.typing(chatId);
+  try {
+    const events = await getEvents(REGION);
+    const scan = model.scanBoard(events);
+
+    const FAM_LABEL = { OU: 'Over/Under', ODDEVEN: 'Odd/Even', COMBO: 'O/U + GG', ANCHOR: '1X2 family' };
+    const marginLines = Object.entries(scan.margins)
+      .sort((a, b) => a[1] - b[1])
+      .map(([fam, m]) => `• ${FAM_LABEL[fam] || fam}: ${(m * 100).toFixed(1)}%`);
+
+    const lines = [];
+    lines.push(`📊 <b>MUGEN stats</b> — rolling session`);
+    lines.push(`model: NB goals (anchored on 1X2) · board: ${scan.events} events · fitted: ${scan.modeled}${scan.modeled ? ` (${((scan.fitOk / scan.modeled) * 100).toFixed(0)}% tight fit)` : ''}`);
+    lines.push(`totals level: model sits ${pp(scan.center)} vs market (board median); edges listed only from events within ±5pp of that`);
+    if (scan.tensionCount) {
+      lines.push(`⚠️ ${scan.tensionCount} event(s) with extreme anchor-vs-totals tension — excluded (model unsure, won't fake it)`);
+    }
+    lines.push('', `<b>bookmaker take (avg margin)</b>:`);
+    lines.push(...marginLines.slice(0, 6));
+    lines.push('', `<b>best edges on the board right now</b> (${scan.positiveCount} picks · line-dev ≥0.5pp, EV ≥2%, model ≥15%):`);
+    if (!scan.top.length) {
+      lines.push(`none — market is consistent with itself today. Confidence gate: nothing to hunt.`);
+    }
+    scan.top.forEach(({ ev, p }, i) => {
+      lines.push(`${num(i)} ${esc(ev.homeTeamName)} vs ${esc(ev.awayTeamName)} → ${esc(p.outcomeDesc)} @${p.odds}`);
+      lines.push(`   <i>model ${(p.modelP * 100).toFixed(1)}% vs fair ${(p.fairP * 100).toFixed(1)}% → ${pp(p.edge)} · EV ${pct(p.evPct)}</i>`);
+    });
+    lines.push('', `<b>this session</b>: ${bookedLog.length} code${bookedLog.length === 1 ? '' : 's'} booked`);
+    if (bookedLog.length) {
+      const avgC = bookedLog.reduce((a, b) => a + (parseFloat(b.combined) || 0), 0) / bookedLog.length;
+      lines.push(`avg combined odds: ${avgC.toFixed(1)} · avg legs: ${(bookedLog.reduce((a, b) => a + b.n, 0) / bookedLog.length).toFixed(1)}`);
+    }
+    lines.push('', `<i>⚠️ hit-rate: pending results feed (M5). Edges above are model-vs-market disagreements, not guarantees — sample size must come first.</i>`);
+
+    let text = lines.join('\n');
+    if (text.length > MAX_MSG) text = text.slice(0, MAX_MSG - 20) + '\n…';
+    await tg.sendMessage(chatId, text);
+  } catch (err) {
+    console.error('stats failed:', err.message);
     await tg.sendMessage(chatId, `⚠️ ${esc(err.friendly || err.message)}`);
   }
 }
@@ -594,6 +888,10 @@ async function handleUpdate(u, tg) {
         return onCut(args, chatId, tg);
       case '/build':
         return onBuild(args, chatId, tg);
+      case '/swap':
+        return onSwap(args, chatId, tg);
+      case '/stats':
+        return onStats(chatId, tg);
       default:
         return tg.sendMessage(chatId, 'Unknown command — try /help');
     }
@@ -605,10 +903,15 @@ async function handleUpdate(u, tg) {
 
 module.exports = { handleUpdate, warmup };
 
-// Pre-fill the fixtures cache (called at boot, retried until the
-// upstream rate-limit cools down) so the first /slip answers instantly.
+// Pre-fill fixtures + model fits (retried at boot until the
+// upstream rate-limit cools down) so first commands answer instantly.
 async function warmup() {
   const events = await getEvents(REGION);
-  console.log(`🔥 fixtures warmed: ${events.length} events`);
+  let fitted = 0;
+  for (const ev of events) {
+    const sc = model.scoreEvent(ev);
+    if (sc.lh != null) fitted++;
+  }
+  console.log(`🔥 fixtures warmed: ${events.length} events · model fitted: ${fitted}`);
   return events;
 }
