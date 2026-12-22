@@ -8,6 +8,12 @@
 //  { ok:false, reason } so the math brain keeps working.
 // ============================================================
 
+// Some hosts (Render included) resolve googleapis.com to IPv6
+// first while the IPv6 route is broken → connection dies before
+// any request goes out. Force IPv4 preference process-wide.
+const dns = require('dns');
+try { dns.setDefaultResultOrder('ipv4first'); } catch { /* older node */ }
+
 const MODEL_DEFAULT = 'gemini-3.8-flash'; // free tier, Google's recommended default
 const FALLBACK_MODEL = 'gemini-3.5-flash-lite'; // if the default404s
 
@@ -40,8 +46,9 @@ async function callGemini(parts, { json = false, temp = 0.2 } = {}) {
         }),
         signal: AbortSignal.timeout(60000),
       });
-    } catch {
-      return { ok: false, reason: 'network' };
+    } catch (e) {
+      const code = (e && e.cause && e.cause.code) || e.name || 'error';
+      return { ok: false, reason: `net:${code}`.slice(0, 32) };
     }
     if (res.status === 429) return { ok: false, reason: 'quota' };
     if (res.status === 404 && i < chain.length - 1) continue; // model missing → try fallback
