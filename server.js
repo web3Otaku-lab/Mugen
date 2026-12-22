@@ -13,6 +13,7 @@
 const http = require('http');
 const { Telegram } = require('./telegram');
 const { handleUpdate, warmup } = require('./bot');
+const gemini = require('./gemini');
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 const PORT = Number(process.env.PORT || 3002);
@@ -49,12 +50,38 @@ const PAGE = `<!DOCTYPE html>
  <p>talk to it: <code>@Mugemsama_bot</code></p>
 </div></body></html>`;
 
+// ---------- AI self-test (M4): background ping to Gemini so /health
+// reports whether the AI layer actually answers from this server.
+// Never blocks the health endpoint (UptimeRobot depends on it).
+let aiTest = { running: false, started: 0, result: null };
+function triggerAiTest() {
+  if (!gemini.enabled()) { aiTest.result = { enabled: false }; return; }
+  if (aiTest.running) return;
+  if (aiTest.result && Date.now() - aiTest.started < 600000) return; // fresh ≤10min
+  aiTest.running = true;
+  aiTest.started = Date.now();
+  const t0 = Date.now();
+  gemini
+    .ask('Reply with only the word: ok.', 'Connectivity ping.')
+    .then((r) => {
+      aiTest.result = r.ok
+        ? { enabled: true, ok: true, ms: Date.now() - t0, reply: String(r.text).slice(0, 24) }
+        : { enabled: true, ok: false, ms: Date.now() - t0, reason: r.reason };
+    })
+    .catch((e) => { aiTest.result = { enabled: true, ok: false, reason: 'throw:' + String(e.message).slice(0, 40) }; })
+    .finally(() => { aiTest.running = false; });
+}
+
 http
   .createServer((req, res) => {
     const path = (req.url || '/').split('?')[0];
     if (path === '/health') {
+      triggerAiTest();
+      const ai = !gemini.enabled()
+        ? { enabled: false }
+        : aiTest.result || { enabled: true, pending: true };
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ ok: true, token: !!TOKEN, uptime: uptime() }));
+      return res.end(JSON.stringify({ ok: true, token: !!TOKEN, uptime: uptime(), ai }));
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(PAGE);

@@ -15,6 +15,8 @@ and scores everything with a goals model. **It prepares — you place the bet.**
 | `/build 1000` | Generate a slip with combined odds ≥ target |
 | `/build 50 today` | Windows: `today` · `tomorrow` · `tonight` (to 02:00) · `week` |
 | `/stats` | Model health, bookmaker margins, today's best edges |
+| `/ask <question>` | Ask the AI about edges, odds, your tickets (Gemini free tier) |
+| 📸 **send a screenshot** | AI reads the legs from any slip photo → model-scored → booking button |
 | `/status` | Engine health (uptime, fixtures cache, pending slips) |
 | `/help` | Usage |
 
@@ -37,6 +39,7 @@ Supported picks: team wins · over/under · double chance (1x, x2, 12) · draw �
 
 ```bash
 TELEGRAM_BOT_TOKEN=xxxx npm start   # → status page on :3002
+# optional (M4): GEMINI_API_KEY=xxxx enables screenshots + /ask
 ```
 
 ## Files
@@ -49,6 +52,7 @@ TELEGRAM_BOT_TOKEN=xxxx npm start   # → status page on :3002
 | `parser.js` | Text → structured slip (ported from SLIPMATE) |
 | `sportybet.js` | SportyBet client: fixtures + booking codes + code reader (anonymous/non-staking) |
 | `model.js` | The math brain: NB goals fit, edges, tension, board scan |
+| `gemini.js` | M4 AI layer: screenshots/text → MUGEN language (optional; math brain unaffected) |
 
 ## Deploy
 
@@ -59,7 +63,7 @@ GitHub + Render (Frankfurt region recommended). Secrets → Render **Environment
 - ✅ M1: bot alive (/slip + booking)
 - ✅ M2: slip surgery (/code, /merge, /cut, /build + date windows)
 - ✅ M3: math brain (NB model, edges, /swap, /stats)
-- ⬜ M4: AI layer (Gemini: screenshots, /ask, natural language)
+- ✅ M4: AI layer (Gemini: screenshots, /ask, natural language)
 - ⬜ M5: learning loop (/track, results feed, recalibration)
 
 Not affiliated with SportyBet. 18+. Personal use.
