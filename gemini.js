@@ -31,7 +31,7 @@ async function callGemini(parts, { json = false, temp = 0.2 } = {}) {
   const chain = [model()];
   for (const fm of FALLBACK_MODELS) if (!chain.includes(fm)) chain.push(fm);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  let lastSrv = 503;
+  let lastFail = 'api-503';
 
   for (let i = 0; i < chain.length; i++) {
     const m = chain[i];
@@ -48,16 +48,20 @@ async function callGemini(parts, { json = false, temp = 0.2 } = {}) {
               ...(json ? { responseMimeType: 'application/json' } : {}),
             },
           }),
-          signal: AbortSignal.timeout(60000),
+          // fast-fail: a healthy Google answers in2-10s; a stall is a
+          // dead path or a jammed model queue → move on quickly
+          signal: AbortSignal.timeout(30000),
         });
       } catch (e) {
         const code = (e && e.cause && e.cause.code) || e.name || 'error';
-        return { ok: false, reason: `net:${code}`.slice(0, 32) };
+        lastFail = `net:${code}`.slice(0, 32);
+        if (attempt === 0) continue; // fresh connection retry (stale socket dodge)
+        break; // next model
       }
       if (res.status === 429) return { ok: false, reason: 'quota' };
-      if (res.status === 404) break; // model missing → next in chain
+      if (res.status === 404) { lastFail = 'api-404'; break; } // model missing → next
       if (res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) {
-        lastSrv = res.status;
+        lastFail = `api-${res.status}`;
         if (attempt === 0) { await sleep(1500); continue; } // transient → one retry
         break; // still busy → try the fallback model
       }
@@ -70,7 +74,7 @@ async function callGemini(parts, { json = false, temp = 0.2 } = {}) {
       return { ok: true, text };
     }
   }
-  return { ok: false, reason: `api-${lastSrv}` };
+  return { ok: false, reason: lastFail };
 }
 
 // The contract with parser.js: only forms parseSegment understands.
