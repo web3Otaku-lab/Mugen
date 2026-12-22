@@ -159,4 +159,23 @@ async function readBooking(code, { region = 'ng' } = {}) {
   return json.data || {};
 }
 
-module.exports = { fetchFixtures, createBooking, readBooking, REGIONS };
+// ---- M5: finished-match facts (results feed) ----
+// One event's final score + status. Read-only; settles tracked legs.
+async function getEventBrief(eventId, { region = 'ng' } = {}) {
+  const json = await fetchPageWithRetry(
+    `${BASE}/api/${region}/factsCenter/event?eventId=${encodeURIComponent(eventId)}`,
+    { headers: headers(region), signal: AbortSignal.timeout(15000) },
+    2 // gentle: results checks are never urgent
+  );
+  const d = json.data || {};
+  return {
+    eventId: d.eventId || eventId,
+    matchStatus: d.matchStatus || '',
+    setScore: d.setScore || '',
+    home: d.homeTeamName || '',
+    away: d.awayTeamName || '',
+    estimateStartTime: d.estimateStartTime || null,
+  };
+}
+
+module.exports = { fetchFixtures, createBooking, readBooking, getEventBrief, REGIONS };

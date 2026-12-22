@@ -54,10 +54,14 @@ const PAGE = `<!DOCTYPE html>
 // reports whether the AI layer actually answers from this server.
 // Never blocks the health endpoint (UptimeRobot depends on it).
 let aiTest = { running: false, started: 0, result: null };
-function triggerAiTest() {
+// Quota rule: passive /health hits (UptimeRobot, keep-alive) NEVER call
+// Gemini — the free daily allowance belongs to the user. Only an explicit
+// /health?aitest=1 runs a test, min60s apart.
+function triggerAiTest(force) {
   if (!gemini.enabled()) { aiTest.result = { enabled: false }; return; }
+  if (!force) return;
   if (aiTest.running) return;
-  if (aiTest.result && Date.now() - aiTest.started < 600000) return; // fresh ≤10min
+  if (Date.now() - aiTest.started < 60000) return;
   aiTest.running = true;
   aiTest.started = Date.now();
   const t0 = Date.now();
@@ -76,10 +80,13 @@ http
   .createServer((req, res) => {
     const path = (req.url || '/').split('?')[0];
     if (path === '/health') {
-      triggerAiTest();
+      const force = /aitest=1/.test((req.url || '').split('?')[1] || '');
+      triggerAiTest(force);
       const ai = !gemini.enabled()
         ? { enabled: false }
-        : aiTest.result || { enabled: true, pending: true };
+        : aiTest.result
+          ? aiTest.result
+          : { enabled: true, ...(aiTest.running ? { testing: true } : { untested: true }) };
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true, token: !!TOKEN, uptime: uptime(), ai }));
     }

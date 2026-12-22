@@ -7,7 +7,8 @@
 // ============================================================
 'use strict';
 
-const { fetchFixtures, createBooking, readBooking } = require('./sportybet');
+const { fetchFixtures, createBooking, readBooking, getEventBrief } = require('./sportybet');
+const track = require('./track');
 const { resolveSlip } = require('./parser');
 const gemini = require('./gemini');
 const model = require('./model');
@@ -142,6 +143,7 @@ Inter vs Lazio over 2.5</code>
 <b>Brain</b>
 <code>/stats</code> — model health, market margins, today's best edges
 <code>/ask question</code> — ask the AI about edges, odds, your tickets
+<code>/track</code> — results feed: every booked code is auto-tracked → hit-rate, P/L, calibration when matches finish
 
 <b>Vision</b>
 📸 send a screenshot of any slip — I read the legs, score them, and can book them
@@ -275,15 +277,35 @@ function composeSlip(slip, events = null) {
   if (text.length > MAX_MSG) text = text.slice(0, MAX_MSG - 20) + '\n…';
 
   const keyboard = resolved.length
-    ? { inline_keyboard: [[{ text: `🎫 Get booking code (${resolved.length})`, callback_data: `bk:${storeSlip(slip, resolved)}` }]] }
+    ? { inline_keyboard: [[{ text: `🎫 Get booking code (${resolved.length})`, callback_data: `bk:${storeSlip(slip, resolved, scores)}` }]] }
     : null;
 
   return { text, keyboard };
 }
 
-function storeSlip(slip, resolved) {
+function storeSlip(slip, resolved, scores = []) {
   const id = newSlipId();
   for (const [k, v] of pending) if (Date.now() - v.created > PENDING_TTL_MS) pending.delete(k);
+  // M5: per-leg metadata so every booked code joins the results feed
+  const legMeta = resolved.map((l) => {
+    const i = slip.legs.indexOf(l);
+    const s = scores[i] || null;
+    return {
+      eventId: l.eventId,
+      home: l.home,
+      away: l.away,
+      kickoff: l.kickoff,
+      marketId: l.marketId,
+      outcomeId: l.outcomeId,
+      ...(l.specifier ? { specifier: l.specifier } : {}),
+      pick: l.pick || null,
+      pickLabel: l.pickLabel,
+      odds: l.odds,
+      family: s ? s.family : null,
+      modelP: s && s.modelP != null ? s.modelP : null,
+      fairP: s && s.fairP != null ? s.fairP : null,
+    };
+  });
   pending.set(id, {
     selections: resolved.map((l) => ({
       eventId: l.eventId,
@@ -291,6 +313,7 @@ function storeSlip(slip, resolved) {
       outcomeId: l.outcomeId,
       ...(l.specifier ? { specifier: l.specifier } : {}),
     })),
+    legs: legMeta,
     region: REGION,
     n: resolved.length,
     odds: slip.combinedOdds ? slip.combinedOdds.toFixed(2) : '—',
@@ -370,6 +393,10 @@ async function onBook(slipId, cbq, tg) {
     const data = await createBooking(item.selections, { region: item.region });
     if (!data.shareCode) throw new Error('SportyBet did not return a booking code.');
     pending.delete(slipId);
+    // M5: auto-track every booked code into the results feed
+    if (item.legs && item.legs.length) {
+      track.add({ chatId, code: data.shareCode, combined: item.odds, n: item.n, legs: item.legs });
+    }
     await sendBooked(chatId, tg, data, item.n, item.odds);
   } catch (err) {
     console.error('booking failed:', err.message);
@@ -827,6 +854,54 @@ async function onSwap(rawArgs, chatId, tg) {
 // ============================================================
 //  /stats — model health + board edges (honest about limits)
 // ============================================================
+// ============================================================
+//  /track — M5 results feed: settle finished legs + honest stats
+// ============================================================
+async function onTrack(chatId, tg) {
+  if (!cooldown(chatId)) return;
+  await tg.typing(chatId);
+  try {
+    const before = track.forChat(chatId);
+    if (!before.length) {
+      return tg.sendMessage(
+        chatId,
+        '📈 <b>Nothing tracked yet.</b>\nEvery code you book with me is tracked automatically — book one, then come back once matches finish.',
+        { parse_mode: 'HTML' }
+      );
+    }
+    await track.settleChat(chatId, getEventBrief);
+    const s = track.summarize(track.forChat(chatId));
+
+    const lines = [
+      `📈 <b>Your results feed</b> — ${s.slips} slip${s.slips === 1 ? '' : 's'} tracked · ${s.total} leg${s.total === 1 ? '' : 's'}`,
+    ];
+    if (s.settled) {
+      lines.push(`settled: <b>${s.won} ✅</b> · <b>${s.lost} ❌</b> · ${s.push} ↔️ push · ${s.pending} pending`);
+      if (s.hitRate != null) lines.push(`hit-rate: <b>${(s.hitRate * 100).toFixed(1)}%</b> (${s.won} of ${s.won + s.lost} decided)`);
+      lines.push(`flat-stake P/L: <b>${s.pnl >= 0 ? '+' : ''}${s.pnl.toFixed(2)}u</b> (every leg = 1 unit)`);
+      if (s.calWon != null && s.calLost != null) {
+        lines.push(`calibration: model said <b>${(s.calWon * 100).toFixed(1)}%</b> on winners vs <b>${(s.calLost * 100).toFixed(1)}%</b> on losers`);
+      }
+      const famLines = Object.entries(s.byFam)
+        .sort((a, b) => b[1].settled - a[1].settled)
+        .map(([f, v]) => `• ${f}: ${v.won}/${v.settled}`);
+      if (famLines.length) lines.push('', ...famLines);
+      lines.push(
+        '',
+        s.settled < 50
+          ? `<i>sample: ${s.settled}/50 legs — small samples swing hard. No guarantees; the honest verdict needs 50+ settled legs.</i>`
+          : `<i>${s.settled} settled legs — the sample is getting meaningful. Still no guarantees.</i>`
+      );
+    } else {
+      lines.push(`all <b>${s.total}</b> legs pending — results settle by themselves when matches finish. Run /track again later.`);
+    }
+    await tg.sendMessage(chatId, lines.join('\n'));
+  } catch (err) {
+    console.error('track failed:', err.message);
+    await tg.sendMessage(chatId, `⚠️ ${esc(err.friendly || err.message)}`);
+  }
+}
+
 async function onStats(chatId, tg) {
   if (!cooldown(chatId)) return;
   await tg.typing(chatId);
@@ -946,6 +1021,8 @@ async function handleUpdate(u, tg) {
         return onSwap(args, chatId, tg);
       case '/stats':
         return onStats(chatId, tg);
+      case '/track':
+        return onTrack(chatId, tg);
       default:
         return tg.sendMessage(chatId, 'Unknown command — try /help');
     }

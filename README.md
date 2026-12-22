@@ -16,6 +16,7 @@ and scores everything with a goals model. **It prepares — you place the bet.**
 | `/build 50 today` | Windows: `today` · `tomorrow` · `tonight` (to 02:00) · `week` |
 | `/stats` | Model health, bookmaker margins, today's best edges |
 | `/ask <question>` | Ask the AI about edges, odds, your tickets (Gemini free tier) |
+| `/track` | Results feed: every booked code is auto-tracked → hit-rate, flat-stake P/L, calibration when matches finish |
 | 📸 **send a screenshot** | AI reads the legs from any slip photo → model-scored → booking button |
 | `/status` | Engine health (uptime, fixtures cache, pending slips) |
 | `/help` | Usage |
@@ -53,6 +54,7 @@ TELEGRAM_BOT_TOKEN=xxxx npm start   # → status page on :3002
 | `sportybet.js` | SportyBet client: fixtures + booking codes + code reader (anonymous/non-staking) |
 | `model.js` | The math brain: NB goals fit, edges, tension, board scan |
 | `gemini.js` | M4 AI layer: screenshots/text → MUGEN language (optional; math brain unaffected) |
+| `track.js` | M5 results feed: auto-tracking, score settlement, honest stats (hit-rate, P/L, calibration) |
 
 ## Deploy
 
@@ -64,6 +66,6 @@ GitHub + Render (Frankfurt region recommended). Secrets → Render **Environment
 - ✅ M2: slip surgery (/code, /merge, /cut, /build + date windows)
 - ✅ M3: math brain (NB model, edges, /swap, /stats)
 - ✅ M4: AI layer (Gemini: screenshots, /ask, natural language)
-- ⬜ M5: learning loop (/track, results feed, recalibration)
+- ✅ M5: learning loop (/track auto-tracking, results feed, calibration)
 
 Not affiliated with SportyBet. 18+. Personal use.

@@ -366,6 +366,14 @@ function resolveSlip(text, events) {
     legs.push({
       status: 'resolved',
       raw: pick.raw,
+      // structured pick — M5 results feed settles against this
+      pick: {
+        type: pickWithSide.type,
+        side: pickWithSide.side || null,
+        line: pickWithSide.line ?? null,
+        ouDir: pickWithSide.ouDir || null,
+        dcCode: pickWithSide.dcCode ?? null,
+      },
       eventId: ev.eventId,
       home: ev.homeTeamName,
       away: ev.awayTeamName,
