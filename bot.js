@@ -175,7 +175,7 @@ function aiFailReason(reason) {
   if (reason === 'quota') return "⚠️ Gemini's free daily quota is used up — it resets at midnight Pacific. Send your games as text for now.";
   if (reason === 'blocked') return 'Gemini declined to read that image — try a clearer crop or send as text.';
   if (reason === 'network') return '⚠️ Could not reach the AI service — try again shortly, or send as text.';
-  return '⚠️ AI read failed — send your games as text instead.';
+  return `⚠️ AI read failed (code: ${esc(String(reason))}) — send your games as text, and tell me this code.`;
 }
 
 async function onPhoto(msg, tg) {
@@ -189,7 +189,10 @@ async function onPhoto(msg, tg) {
     const photo = msg.photo[msg.photo.length - 1]; // largest = best quality
     const b64 = await tg.downloadPhoto(photo.file_id);
     const r = await gemini.toSlipText({ imageB64: b64 });
-    if (!r.ok) return tg.sendMessage(chatId, aiFailReason(r.reason));
+    if (!r.ok) {
+      console.error('gemini photo failed:', r.reason);
+      return tg.sendMessage(chatId, aiFailReason(r.reason));
+    }
     if (!r.text) {
       return tg.sendMessage(chatId, "📸 I couldn't find any picks in that screenshot — try a tighter crop, or send the games as text.");
     }
@@ -923,7 +926,10 @@ async function handleUpdate(u, tg) {
           console.error('ask context failed:', e.message);
         }
         const r = await gemini.ask(args, context);
-        if (!r.ok) return tg.sendMessage(chatId, aiFailReason(r.reason));
+        if (!r.ok) {
+          console.error('gemini ask failed:', r.reason);
+          return tg.sendMessage(chatId, aiFailReason(r.reason));
+        }
         return tg.sendMessage(chatId, `🧠 ${r.text}`);
       }
       case '/slip':

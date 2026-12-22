@@ -9,39 +9,51 @@
 // ============================================================
 
 const MODEL_DEFAULT = 'gemini-3.8-flash'; // free tier, Google's recommended default
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite'; // if the default404s
 
 function model() { return process.env.GEMINI_MODEL || MODEL_DEFAULT; }
-function key() { return process.env.GEMINI_API_KEY || ''; }
+// scrub copy-paste artifacts: surrounding quotes, spaces, newlines
+function key() {
+  return (process.env.GEMINI_API_KEY || '').trim().replace(/^["']+|["']+$/g, '').trim();
+}
 function enabled() { return Boolean(key()); }
 
 async function callGemini(parts, { json = false, temp = 0.2 } = {}) {
   const k = key();
   if (!k) return { ok: false, reason: 'no-key' };
-  let res;
-  try {
-    res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model()}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': k },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          temperature: temp,
-          ...(json ? { responseMimeType: 'application/json' } : {}),
-        },
-      }),
-      signal: AbortSignal.timeout(60000),
-    });
-  } catch {
-    return { ok: false, reason: 'network' };
+  const chain = [model()];
+  if (chain[0] !== FALLBACK_MODEL) chain.push(FALLBACK_MODEL);
+
+  for (let i = 0; i < chain.length; i++) {
+    const m = chain[i];
+    let res;
+    try {
+      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': k },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            temperature: temp,
+            ...(json ? { responseMimeType: 'application/json' } : {}),
+          },
+        }),
+        signal: AbortSignal.timeout(60000),
+      });
+    } catch {
+      return { ok: false, reason: 'network' };
+    }
+    if (res.status === 429) return { ok: false, reason: 'quota' };
+    if (res.status === 404 && i < chain.length - 1) continue; // model missing → try fallback
+    if (!res.ok) return { ok: false, reason: `api-${res.status}` };
+    let data;
+    try { data = await res.json(); } catch { return { ok: false, reason: 'bad-json' }; }
+    const text = (data.candidates?.[0]?.content?.parts || [])
+      .map((p) => p.text || '').join('').trim();
+    if (!text) return { ok: false, reason: data.promptFeedback?.blockReason ? 'blocked' : 'empty' };
+    return { ok: true, text };
   }
-  if (res.status === 429) return { ok: false, reason: 'quota' };
-  if (!res.ok) return { ok: false, reason: `api-${res.status}` };
-  let data;
-  try { data = await res.json(); } catch { return { ok: false, reason: 'bad-json' }; }
-  const text = (data.candidates?.[0]?.content?.parts || [])
-    .map((p) => p.text || '').join('').trim();
-  if (!text) return { ok: false, reason: data.promptFeedback?.blockReason ? 'blocked' : 'empty' };
-  return { ok: true, text };
+  return { ok: false, reason: 'api-404' };
 }
 
 // The contract with parser.js: only forms parseSegment understands.
