@@ -88,7 +88,63 @@ function settleLeg(pick, h, a, home, away) {
     }
     return null;
   }
+  if (pick.type === 'OE') {
+    const isOdd = total % 2 === 1;
+    return (pick.oddEven === 'Odd') === isOdd ? 'won' : 'lost';
+  }
+  if (pick.type === 'COMBO') {
+    const line = parseFloat(pick.line);
+    if (!Number.isFinite(line)) return null;
+    if (total === line) return 'push'; // integer-line push on the O/U part
+    const ouOk = (pick.ouDir === 'Over') === (total > line);
+    const bothScore = h > 0 && a > 0;
+    const ggOk = pick.gg === bothScore;
+    return ouOk && ggOk ? 'won' : 'lost';
+  }
   return null;
+}
+
+// Translate a model/booking pick descriptor into a structured pick for
+// settlement. marketId:1=1X2,10=DC,11=DNB,18=O/U,26=Odd/Even,36=O/U+GG.
+function pickFromModel(p) {
+  if (!p) return null;
+  const mid = String(p.marketId ?? '');
+  const desc = String(p.outcomeDesc || '');
+  const d = desc.toLowerCase();
+  if (mid === '1') {
+    if (d.includes('draw')) return { type: 'DRAW' };
+    if (d.includes('home')) return { type: 'WIN', side: 'Home' };
+    if (d.includes('away')) return { type: 'WIN', side: 'Away' };
+    return null;
+  }
+  if (mid === '10') {
+    if (/home or draw|draw or home/.test(d)) return { type: 'DC', dcCode: '1x' };
+    if (/draw or away|away or draw/.test(d)) return { type: 'DC', dcCode: '2x' };
+    if (/home or away|away or home/.test(d)) return { type: 'DC', dcCode: '12' };
+    return null;
+  }
+  if (mid === '11') return { type: 'DNB', side: d.includes('away') ? 'Away' : 'Home' };
+  if (mid === '18') {
+    const m = desc.match(/(over|under)\s*([\d.]+)/i);
+    if (m) return { type: 'OU', ouDir: m[1][0].toUpperCase() + m[1].slice(1).toLowerCase(), line: parseFloat(m[2]) };
+    const line = parseFloat(String(p.specifier || '').replace(/[^0-9.]/g, ''));
+    if (Number.isFinite(line)) return { type: 'OU', ouDir: d.includes('under') ? 'Under' : 'Over', line };
+    return null;
+  }
+  if (mid === '26') return { type: 'OE', oddEven: d.includes('odd') ? 'Odd' : 'Even' };
+  if (mid === '36') {
+    const m = desc.match(/(over|under)\s*([\d.]+)\s*&\s*(yes|no)/i);
+    if (m) {
+      return {
+        type: 'COMBO',
+        ouDir: m[1][0].toUpperCase() + m[1].slice(1).toLowerCase(),
+        line: parseFloat(m[2]),
+        gg: m[3].toLowerCase() === 'yes',
+      };
+    }
+    return null;
+  }
+  return null; // handicap / unknown → stays pending (honest, never guessed)
 }
 
 function applyResult(leg, brief) {
@@ -167,4 +223,4 @@ function summarize(list) {
   };
 }
 
-module.exports = { add, forChat, settleChat, summarize, settleLeg, applyResult };
+module.exports = { add, forChat, settleChat, summarize, settleLeg, applyResult, pickFromModel };

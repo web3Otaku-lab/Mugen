@@ -133,6 +133,7 @@ Send text (or <code>/slip</code>):
 Inter vs Lazio over 2.5</code>
 <code>/build 1000</code> — slip with combined odds ≥ target
 <code>/build 50 today</code> · <code>/build 100 tomorrow</code> · <code>/build 20 tonight</code> · <code>/build 300 week</code> — only games in that window
+<code>/build 10 games</code> — N best games instead of an odds target (add a window: <code>/build 10 games today</code>)
 
 <b>Surgery on existing codes</b>
 <code>/code ABC123</code> — inspect a booking code
@@ -605,16 +606,24 @@ async function onBuild(rawArgs, chatId, tg) {
   const rawTokens = String(rawArgs || '').trim().toLowerCase().split(/[\s,]+/).filter(Boolean);
   const win = rawTokens.find((t) => WIN_WORDS.includes(t)) || null;
   const numTokens = rawTokens.filter((t) => /^\d+(\.\d+)?$/.test(t));
-  const target = parseFloat(numTokens[0]);
-  const maxLegs = parseInt(numTokens[1], 10);
-  if (!Number.isFinite(target) || target < 1.05 || target > 100000) {
+  // "N games" mode: /build 10 games today — number of games instead of odds target
+  const countMode = rawTokens.some((t) => ['games', 'legs', 'matches', 'fixtures'].includes(t));
+  const nGames = countMode ? parseInt(numTokens[0], 10) : null;
+  const target = countMode ? Infinity : parseFloat(numTokens[0]);
+  const maxLegs = countMode ? null : parseInt(numTokens[1], 10);
+  if (countMode) {
+    if (!Number.isFinite(nGames) || nGames < 2 || nGames > MAX_LEGS) {
+      return tg.sendMessage(chatId, 'Games must be between 2 and 50, e.g. <code>/build 10 games today</code>', { parse_mode: 'HTML' });
+    }
+  } else if (!Number.isFinite(target) || target < 1.05 || target > 100000) {
     return tg.sendMessage(chatId,
       'Usage: <code>/build 1000</code> — target combined odds\n' +
+      'games mode: <code>/build 10 games today</code> — N best games instead of an odds target\n' +
       'window: <code>/build 50 today</code> · <code>/build 100 tomorrow</code> · <code>/build 20 tonight</code> · <code>/build 300 week</code>\n' +
       'cap legs: <code>/build 50 8</code> (target 50, max 8 legs)',
       { parse_mode: 'HTML' });
   }
-  if (Number.isFinite(maxLegs) && (maxLegs < 2 || maxLegs > MAX_LEGS)) {
+  if (!countMode && Number.isFinite(maxLegs) && (maxLegs < 2 || maxLegs > MAX_LEGS)) {
     return tg.sendMessage(chatId, 'Legs must be between 2 and 50.');
   }
   if (!cooldown(chatId)) return;
@@ -644,7 +653,8 @@ async function onBuild(rawArgs, chatId, tg) {
 
     // compose to target: one pick per match, market-family variety,
     // tournament spread, closest landing above the target
-    const { chosen, product, reached } = model.composeToTarget(cands, target, maxLegs || MAX_LEGS);
+    // (count mode: target=Infinity, cap=nGames → exactly N best games)
+    const { chosen, product, reached } = model.composeToTarget(cands, target, countMode ? nGames : maxLegs || MAX_LEGS);
     if (!chosen.length) return tg.sendMessage(chatId, 'Could not compose a slip from current fixtures.');
 
     const noEdgeNote = cands[0].score <= 0.005;
@@ -669,6 +679,7 @@ async function onBuild(rawArgs, chatId, tg) {
         marketId: p.marketId,
         outcomeId: p.outcomeId,
         specifier: p.specifier,
+        pick: track.pickFromModel(p),
         pickLabel,
         odds: p.odds,
         displayOdds: null,
@@ -689,7 +700,15 @@ async function onBuild(rawArgs, chatId, tg) {
       ? `🗓 ${esc(fmtKick(kicks[0]))} → ${esc(fmtKick(kicks[kicks.length - 1]))}\n`
       : '';
     const note = noEdgeNote ? `⚠️ no positive edges in window — built from strongest fair picks\n` : '';
-    const header = `🤖 <b>MUGEN build</b> — target ≥ ${target}${win ? ` · ${win}` : ''}${reached ? '' : ` ⚠️ best effort ${round2(product)}`}\n${span}${note}\n`;
+    // when the odds target can't be reached, say WHY and offer the right move
+    let best = '';
+    if (!countMode && !reached) {
+      best = ` ⚠️ best effort ${round2(product)} — only ${chosen.length} qualified game${chosen.length === 1 ? '' : 's'} in this window${win ? ` (${win})` : ''}, and ${target} isn't reachable from ${chosen.length} leg${chosen.length === 1 ? '' : 's'}.\n`
+        + `💡 Try <code>/build ${chosen.length} games${win ? ` ${win}` : ''}</code> for an exact count, or widen the window (<code>week</code>).\n`;
+    }
+    const header = countMode
+      ? `🎲 <b>MUGEN build</b> — ${chosen.length}${chosen.length === nGames ? '' : `/${nGames}`} games${win ? ` · ${win}` : ''}${chosen.length < nGames ? ' ⚠️ not enough qualified games in this window' : ''}\n${span}${note}\n`
+      : `🤖 <b>MUGEN build</b> — target ≥ ${target}${win ? ` · ${win}` : ''}\n${span}${note}${best}\n`;
     await tg.sendMessage(chatId, header + text, keyboard ? { reply_markup: keyboard } : {});
   } catch (err) {
     console.error('build failed:', err.message);
@@ -711,6 +730,7 @@ function pairToLeg({ sel, ev, mkt, outc }) {
     marketId: sel.marketId,
     outcomeId: sel.outcomeId,
     specifier: sel.specifier || null,
+    pick: track.pickFromModel({ marketId: sel.marketId, outcomeDesc: outc ? outc.desc : '', specifier: sel.specifier }),
     pickLabel: outc ? outc.desc : (mkt ? mkt.desc : '?'),
     odds: outc ? parseFloat(outc.odds) : null,
     displayOdds: null,
@@ -828,6 +848,7 @@ async function onSwap(rawArgs, chatId, tg) {
       marketId: rp.marketId,
       outcomeId: rp.outcomeId,
       specifier: rp.specifier,
+      pick: track.pickFromModel(rp),
       pickLabel: rLabel,
       odds: rp.odds,
       displayOdds: null,

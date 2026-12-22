@@ -13,6 +13,7 @@ and scores everything with a goals model. **It prepares — you place the bet.**
 | `/cut ABC123 2 5` | Drop legs #2 and #5 → new code |
 | `/swap ABC123` | Score every leg, replace the worst one — shows the math |
 | `/build 1000` | Generate a slip with combined odds ≥ target |
+| `/build 10 games [window]` | N best games instead of an odds target (one pick per game, value-ranked) |
 | `/build 50 today` | Windows: `today` · `tomorrow` · `tonight` (to 02:00) · `week` |
 | `/stats` | Model health, bookmaker margins, today's best edges |
 | `/ask <question>` | Ask the AI about edges, odds, your tickets (Gemini free tier) |
