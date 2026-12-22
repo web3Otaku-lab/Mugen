@@ -58,7 +58,10 @@ class Telegram {
   async downloadPhoto(fileId) {
     const info = await this.getFile(fileId);
     if (!info || !info.file_path) throw new Error('Telegram file path unavailable');
-    const res = await fetch(`${this.base}/file/${info.file_path}`, { signal: AbortSignal.timeout(60000) });
+    // NOTE: Telegram's download URL is /file/bot<token>/<path> — NOT /bot<token>/file/<path>
+    const res = await fetch(`https://api.telegram.org/file/bot${this.token}/${info.file_path}`, {
+      signal: AbortSignal.timeout(60000),
+    });
     if (!res.ok) throw new Error(`photo download failed (HTTP ${res.status})`);
     const buf = Buffer.from(await res.arrayBuffer());
     return buf.toString('base64');
