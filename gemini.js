@@ -93,15 +93,26 @@ One pick per line. Use ONLY these line forms:
   TeamA vs TeamB x2
   append @1.85 at the end of a line when the input shows odds for that pick
 Rules:
+- EVERY line must contain a pick. A line like "TeamA vs TeamB @1.51" (teams + odds ONLY) is INVALID — never output it.
+- Translate what the slip shows into the forms:
+    selected team / "Home" / "1"   → TeamA win
+    "Draw" / "X"                   → TeamA vs TeamB draw
+    Over or Under + a number       → TeamA vs TeamB over 2.5
+    "1x" / "x2" / "12"             → TeamA vs TeamB 1x (etc.)
+    a team with "or draw"          → TeamA win or draw
 - Copy team names EXACTLY as they appear in the input (keep spelling and language).
 - The order of the two teams does not matter.
+- If you cannot determine a leg's pick, SKIP THE ENTIRE LEG — never emit teams and odds alone.
 - Skip any pick that cannot be expressed with the forms above (BTTS, correct score, corners, cards, player props, handicaps).
 - If the input contains no usable picks, output nothing at all.
 Example:
 Input: Inter win / Lazio-Inter o2.5 @1.90 / BTTS yes
 Output:
 Inter win
-Lazio vs Inter over 2.5 @1.90`;
+Lazio vs Inter over 2.5 @1.90
+Input (screenshot shows Home selected): Notts County vs Blackpool FC @1.51
+Output:
+Notts County win @1.51`;
 
 // text or image → MUGEN slip language (parser-ready lines)
 async function toSlipText({ text, imageB64 } = {}) {
