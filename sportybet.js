@@ -129,4 +129,34 @@ async function createBooking(selections, { region = 'ng' } = {}) {
   return json.data || {};
 }
 
-module.exports = { fetchFixtures, createBooking, REGIONS };
+// ---- Read an existing booking code (legs + odds + rebookable ids) ----
+async function readBooking(code, { region = 'ng' } = {}) {
+  const clean = String(code || '').trim().toUpperCase();
+  if (!/^[A-Z0-9]{4,12}$/.test(clean)) {
+    const err = new Error('Invalid code format');
+    err.friendly = 'Booking codes look like ABC123 — check the code.';
+    err.code = 'BADCODE';
+    throw err;
+  }
+  const res = await fetch(`${BASE}/api/${region}/orders/share/${encodeURIComponent(clean)}`, {
+    headers: headers(region),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw upstreamError(res.status);
+
+  const json = await res.json();
+  if (json.bizCode !== 10000) {
+    const err = new Error(json.message || 'Could not read that code.');
+    err.upstreamStatus = 200;
+    err.friendly =
+      json.bizCode === 19001
+        ? "That booking code doesn't exist or has expired."
+        : json.bizCode === 19000
+          ? 'Invalid booking code.'
+          : 'SportyBet could not read that code right now. Try again shortly.';
+    throw err;
+  }
+  return json.data || {};
+}
+
+module.exports = { fetchFixtures, createBooking, readBooking, REGIONS };
