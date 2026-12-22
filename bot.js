@@ -9,6 +9,7 @@
 
 const { fetchFixtures, createBooking, readBooking } = require('./sportybet');
 const { resolveSlip } = require('./parser');
+const gemini = require('./gemini');
 const model = require('./model');
 
 const REGION = 'ng'; // default; /region comes later
@@ -140,6 +141,10 @@ Inter vs Lazio over 2.5</code>
 
 <b>Brain</b>
 <code>/stats</code> — model health, market margins, today's best edges
+<code>/ask question</code> — ask the AI about edges, odds, your tickets
+
+<b>Vision</b>
+📸 send a screenshot of any slip — I read the legs, score them, and can book them
 
 <b>Other</b>
 <code>/status</code> — engine health
@@ -156,9 +161,44 @@ function statusText() {
   return `⚙️ <b>MUGEN status</b>
 uptime: ${h}h ${m}m
 fixtures: ${fresh ? `fresh (${mins}m ago) · ${cache.events.length} events` : mins != null ? `stale (${mins}m old)` : 'cold — none loaded yet'}
+ai: ${gemini.enabled() ? `on (${gemini.model()})` : 'off — add GEMINI_API_KEY'}
 pending slips: ${pending.size}
 booked this session: ${bookedLog.length}
 region: ${REGION.toUpperCase()}`;
+}
+
+// ============================================================
+//  M4 — screenshot intake + AI failure messages
+// ============================================================
+function aiFailReason(reason) {
+  if (reason === 'no-key') return '🧠 AI layer not activated yet — add the GEMINI_API_KEY on Render (M4 setup).';
+  if (reason === 'quota') return "⚠️ Gemini's free daily quota is used up — it resets at midnight Pacific. Send your games as text for now.";
+  if (reason === 'blocked') return 'Gemini declined to read that image — try a clearer crop or send as text.';
+  if (reason === 'network') return '⚠️ Could not reach the AI service — try again shortly, or send as text.';
+  return '⚠️ AI read failed — send your games as text instead.';
+}
+
+async function onPhoto(msg, tg) {
+  const chatId = msg.chat.id;
+  if (!gemini.enabled()) {
+    return tg.sendMessage(chatId, aiFailReason('no-key'));
+  }
+  if (!cooldown(chatId)) return;
+  await tg.typing(chatId);
+  try {
+    const photo = msg.photo[msg.photo.length - 1]; // largest = best quality
+    const b64 = await tg.downloadPhoto(photo.file_id);
+    const r = await gemini.toSlipText({ imageB64: b64 });
+    if (!r.ok) return tg.sendMessage(chatId, aiFailReason(r.reason));
+    if (!r.text) {
+      return tg.sendMessage(chatId, "📸 I couldn't find any picks in that screenshot — try a tighter crop, or send the games as text.");
+    }
+    console.log('📥 gemini slip:', JSON.stringify(r.text).slice(0, 300));
+    return onSlip(r.text, chatId, tg, true); // cooldown already applied above
+  } catch (err) {
+    console.error('photo failed:', err.message);
+    return tg.sendMessage(chatId, `⚠️ Couldn't read that photo (${esc(err.message)}). Send the games as text instead.`);
+  }
 }
 
 // ============================================================
@@ -256,13 +296,13 @@ function storeSlip(slip, resolved) {
   return id;
 }
 
-async function onSlip(rawText, chatId, tg) {
+async function onSlip(rawText, chatId, tg, skipCooldown = false) {
   const text = String(rawText || '').trim();
   if (text.length < 3) {
     return tg.sendMessage(chatId, 'Send me your games, e.g.\n<code>Inter win\nInter vs Lazio over 2.5</code>', { parse_mode: 'HTML' });
   }
   if (text.length > 4000) return tg.sendMessage(chatId, 'Too long — max 4000 characters.');
-  if (!cooldown(chatId)) return;
+  if (!skipCooldown && !cooldown(chatId)) return;
 
   await tg.typing(chatId);
 
@@ -280,6 +320,27 @@ async function onSlip(rawText, chatId, tg) {
   const { text: msg, keyboard } = composeSlip(slip, events);
   const resolved = slip.legs.filter((l) => l.status === 'resolved').length;
   if (!slip.manual && resolved === 0) {
+    // M4 long-tail: let Gemini rephrase into MUGEN's slip language, retry once
+    if (events && gemini.enabled()) {
+      await tg.typing(chatId);
+      const alt = await gemini.toSlipText({ text });
+      if (alt.ok && alt.text && alt.text.trim() && alt.text.trim() !== text) {
+        try {
+          const slip2 = resolveSlip(alt.text, events);
+          const res2 = slip2.legs.filter((l) => l.status === 'resolved').length;
+          if (res2 > 0) {
+            const c2 = composeSlip(slip2, events);
+            return tg.sendMessage(
+              chatId,
+              `🧠 AI understood it — ${res2} leg${res2 === 1 ? '' : 's'} matched:\n${c2.text}`,
+              c2.keyboard ? { reply_markup: c2.keyboard } : {}
+            );
+          }
+        } catch (e) {
+          console.error('gemini long-tail retry failed:', e.message);
+        }
+      }
+    }
     await tg.sendMessage(chatId, `${msg}\n\n💡 Tip: check team spellings, or add the opponent (<code>TeamA vs TeamB</code>).`, { parse_mode: 'HTML' });
     return;
   }
@@ -823,7 +884,7 @@ async function handleUpdate(u, tg) {
   if (!msg) return;
 
   if (msg.photo) {
-    return tg.sendMessage(msg.chat.id, '📸 Screenshot reading arrives in Milestone 4 — for now, send your games as text.');
+    return onPhoto(msg, tg);
   }
   if (typeof msg.text !== 'string') return;
 
@@ -840,6 +901,31 @@ async function handleUpdate(u, tg) {
         return tg.sendMessage(chatId, HELP);
       case '/status':
         return tg.sendMessage(chatId, statusText());
+      case '/ask': {
+        if (!args) {
+          return tg.sendMessage(chatId, 'Ask me anything, e.g.\n<code>/ask which pick has the best edge today?</code>', { parse_mode: 'HTML' });
+        }
+        if (!gemini.enabled()) return tg.sendMessage(chatId, aiFailReason('no-key'));
+        if (!cooldown(chatId)) return;
+        await tg.typing(chatId);
+        let context = '(live board unavailable right now)';
+        try {
+          const events = await getEvents(REGION);
+          const scan = model.scanBoard(events);
+          context = [
+            `board: ${scan.events} events · model total level ${pp(scan.center)} vs market · tension-flagged: ${scan.tensionCount || 0}`,
+            `avg margins: ${Object.entries(scan.margins).map(([f, m]) => `${f} ${(m * 100).toFixed(1)}%`).join(', ')}`,
+            'top edges:',
+            ...scan.top.slice(0, 5).map(({ ev, p }) =>
+              `- ${ev.homeTeamName} vs ${ev.awayTeamName} → ${p.outcomeDesc} @${p.odds} | model ${(p.modelP * 100).toFixed(1)}% vs fair ${(p.fairP * 100).toFixed(1)}%, edge ${pp(p.edge)}, EV ${pct(p.evPct)}`)
+          ].join('\n');
+        } catch (e) {
+          console.error('ask context failed:', e.message);
+        }
+        const r = await gemini.ask(args, context);
+        if (!r.ok) return tg.sendMessage(chatId, aiFailReason(r.reason));
+        return tg.sendMessage(chatId, `🧠 ${r.text}`);
+      }
       case '/slip':
         return onSlip(args || (msg.reply_to_message && msg.reply_to_message.text) || '', chatId, tg);
       case '/code':

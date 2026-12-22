@@ -49,6 +49,20 @@ class Telegram {
   answer(callbackQueryId, text) {
     return this.call('answerCallbackQuery', { callback_query_id: callbackQueryId, text }).catch(() => {});
   }
+
+  // M4 — photo download for the vision layer
+  getFile(fileId) {
+    return this.call('getFile', { file_id: fileId });
+  }
+
+  async downloadPhoto(fileId) {
+    const info = await this.getFile(fileId);
+    if (!info || !info.file_path) throw new Error('Telegram file path unavailable');
+    const res = await fetch(`${this.base}/file/${info.file_path}`, { signal: AbortSignal.timeout(60000) });
+    if (!res.ok) throw new Error(`photo download failed (HTTP ${res.status})`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.toString('base64');
+  }
 }
 
 module.exports = { Telegram };
