@@ -15,7 +15,8 @@ const dns = require('dns');
 try { dns.setDefaultResultOrder('ipv4first'); } catch { /* older node */ }
 
 const MODEL_DEFAULT = 'gemini-3.8-flash'; // free tier, Google's recommended default
-const FALLBACK_MODEL = 'gemini-3.5-flash-lite'; // if the default404s
+// free-tier rescue chain: walked in order on404/503 until one answers
+const FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
 
 function model() { return process.env.GEMINI_MODEL || MODEL_DEFAULT; }
 // scrub copy-paste artifacts: surrounding quotes, spaces, newlines
@@ -28,39 +29,48 @@ async function callGemini(parts, { json = false, temp = 0.2 } = {}) {
   const k = key();
   if (!k) return { ok: false, reason: 'no-key' };
   const chain = [model()];
-  if (chain[0] !== FALLBACK_MODEL) chain.push(FALLBACK_MODEL);
+  for (const fm of FALLBACK_MODELS) if (!chain.includes(fm)) chain.push(fm);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let lastSrv = 503;
 
   for (let i = 0; i < chain.length; i++) {
     const m = chain[i];
-    let res;
-    try {
-      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': k },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts }],
-          generationConfig: {
-            temperature: temp,
-            ...(json ? { responseMimeType: 'application/json' } : {}),
-          },
-        }),
-        signal: AbortSignal.timeout(60000),
-      });
-    } catch (e) {
-      const code = (e && e.cause && e.cause.code) || e.name || 'error';
-      return { ok: false, reason: `net:${code}`.slice(0, 32) };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let res;
+      try {
+        res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': k },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts }],
+            generationConfig: {
+              temperature: temp,
+              ...(json ? { responseMimeType: 'application/json' } : {}),
+            },
+          }),
+          signal: AbortSignal.timeout(60000),
+        });
+      } catch (e) {
+        const code = (e && e.cause && e.cause.code) || e.name || 'error';
+        return { ok: false, reason: `net:${code}`.slice(0, 32) };
+      }
+      if (res.status === 429) return { ok: false, reason: 'quota' };
+      if (res.status === 404) break; // model missing → next in chain
+      if (res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) {
+        lastSrv = res.status;
+        if (attempt === 0) { await sleep(1500); continue; } // transient → one retry
+        break; // still busy → try the fallback model
+      }
+      if (!res.ok) return { ok: false, reason: `api-${res.status}` };
+      let data;
+      try { data = await res.json(); } catch { return { ok: false, reason: 'bad-json' }; }
+      const text = (data.candidates?.[0]?.content?.parts || [])
+        .map((p) => p.text || '').join('').trim();
+      if (!text) return { ok: false, reason: data.promptFeedback?.blockReason ? 'blocked' : 'empty' };
+      return { ok: true, text };
     }
-    if (res.status === 429) return { ok: false, reason: 'quota' };
-    if (res.status === 404 && i < chain.length - 1) continue; // model missing → try fallback
-    if (!res.ok) return { ok: false, reason: `api-${res.status}` };
-    let data;
-    try { data = await res.json(); } catch { return { ok: false, reason: 'bad-json' }; }
-    const text = (data.candidates?.[0]?.content?.parts || [])
-      .map((p) => p.text || '').join('').trim();
-    if (!text) return { ok: false, reason: data.promptFeedback?.blockReason ? 'blocked' : 'empty' };
-    return { ok: true, text };
   }
-  return { ok: false, reason: 'api-404' };
+  return { ok: false, reason: `api-${lastSrv}` };
 }
 
 // The contract with parser.js: only forms parseSegment understands.
