@@ -551,47 +551,9 @@ async function onBuild(rawArgs, chatId, tg) {
       return tg.sendMessage(chatId, `No suitable fixtures found${win ? ` for ${win}` : ''} — try${win ? ' a different window or' : ''} again later.`);
     }
 
-    // round-robin across market families so a slip isn't all one
-    // market type — best of each family first, then second-best…
-    const groups = new Map();
-    for (const c of cands) {
-      const f = c.p.family;
-      if (!groups.has(f)) groups.set(f, []);
-      groups.get(f).push(c);
-    }
-    const famKeys = [...groups.keys()].sort(
-      (a, b) => (groups.get(b)[0] ? groups.get(b)[0].score : 0) - (groups.get(a)[0] ? groups.get(a)[0].score : 0)
-    );
-    const seq = [];
-    let added = true;
-    while (added) {
-      added = false;
-      for (const k of famKeys) {
-        const g = groups.get(k);
-        if (g.length) { seq.push(g.shift()); added = true; }
-      }
-    }
-
-    // compose to target: best value first, one per match, tournament diversity
-    const cap = Math.min(MAX_LEGS, maxLegs || MAX_LEGS);
-    const tourCount = new Map();
-    const usedEvents = new Set();
-    const chosen = [];
-    let product = 1;
-    const tryPass = (enforceTourCap) => {
-      for (const c of seq) {
-        if (product >= target || chosen.length >= cap) break;
-        if (usedEvents.has(c.ev.eventId)) continue;
-        if (enforceTourCap && (tourCount.get(c.ev.tournament || 'Other') || 0) >= 8) continue;
-        chosen.push(c);
-        usedEvents.add(c.ev.eventId);
-        tourCount.set(c.ev.tournament || 'Other', (tourCount.get(c.ev.tournament || 'Other') || 0) + 1);
-        product *= c.p.odds;
-      }
-    };
-    tryPass(true);
-    if (product < target) tryPass(false);
-    const reached = product >= target;
+    // compose to target: one pick per match, market-family variety,
+    // tournament spread, closest landing above the target
+    const { chosen, product, reached } = model.composeToTarget(cands, target, maxLegs || MAX_LEGS);
     if (!chosen.length) return tg.sendMessage(chatId, 'Could not compose a slip from current fixtures.');
 
     const noEdgeNote = cands[0].score <= 0.005;

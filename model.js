@@ -488,6 +488,77 @@ function buildCandidates(events) {
   return cands;
 }
 
+// ---------- /build composition ----------
+// Round-robin across market families (variety), grow toward the
+// target with best-value legs, and when the next leg would CROSS the
+// target, choose the eligible leg that lands CLOSEST above it.
+function composeToTarget(cands, target, maxLegs = 50) {
+  const cap = Math.min(50, maxLegs);
+
+  // round-robin: best of each family first, then second-best…
+  const groups = new Map();
+  for (const c of cands) {
+    const f = c.p.family;
+    if (!groups.has(f)) groups.set(f, []);
+    groups.get(f).push(c);
+  }
+  const famKeys = [...groups.keys()].sort(
+    (a, b) => (groups.get(b)[0] ? groups.get(b)[0].score : 0) - (groups.get(a)[0] ? groups.get(a)[0].score : 0)
+  );
+  const seq = [];
+  let added = true;
+  while (added) {
+    added = false;
+    for (const k of famKeys) {
+      const g = groups.get(k);
+      if (g.length) { seq.push(g.shift()); added = true; }
+    }
+  }
+
+  const tourOf = (c) => (c.ev && c.ev.tournament) || 'Other';
+  const tourCount = new Map();
+  const used = new Set();
+  const chosen = [];
+  let product = 1;
+
+  const eligible = (c, enforceTour) =>
+    !used.has(c.ev.eventId) &&
+    !(enforceTour && (tourCount.get(tourOf(c)) || 0) >= 8);
+
+  const take = (c) => {
+    chosen.push(c);
+    used.add(c.ev.eventId);
+    tourCount.set(tourOf(c), (tourCount.get(tourOf(c)) || 0) + 1);
+    product *= c.p.odds;
+  };
+
+  const grow = (enforceTour) => {
+    for (const c of seq) {
+      if (product >= target || chosen.length >= cap) return;
+      if (!eligible(c, enforceTour)) continue;
+      if (product * c.p.odds < target) { take(c); continue; }
+      // this leg would cross the target — find the best landing among
+      // ALL eligible candidates (smallest overshoot, value as tiebreak)
+      let best = null;
+      for (const cand of seq) {
+        if (!eligible(cand, enforceTour)) continue;
+        const np = product * cand.p.odds;
+        if (np < target) continue;
+        if (!best || np < best.np || (np === best.np && cand.score > best.score)) {
+          best = { c: cand, np, score: cand.score };
+        }
+      }
+      if (best) take(best.c);
+      return;
+    }
+  };
+
+  grow(true);                 // pass1: tournament diversity cap
+  if (product < target) grow(false); // pass2: relax the cap if short
+
+  return { chosen, product, reached: product >= target };
+}
+
 // ---------- /stats board scan ----------
 function scanBoard(events) {
   const all = [];
@@ -560,5 +631,6 @@ module.exports = {
   scoreSlipLegs,
   correlationFlags,
   buildCandidates,
+  composeToTarget,
   scanBoard,
 };
