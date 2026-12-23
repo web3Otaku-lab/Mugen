@@ -239,7 +239,12 @@ function composeSlip(slip, events = null) {
   scores.forEach((s) => { if (s && s.family !== 'ANCHOR' && s.edge > 0.005 && s.evPct > 0) valueLegs++; });
 
   lines.push(`🎯 <b>Your slip</b> — ${resolved.length}/${slip.totalCount} matched`);
-  if (slip.combinedOdds) lines.push(`Combined odds: <b>${slip.combinedOdds.toFixed(2)}</b>`);
+  if (slip.combinedOdds) {
+    const longshot = slip.combinedOdds >= 1000
+      ? '\n⚠️ long-shot territory — each extra leg multiplies hard. For playable combos use an odds target: <code>/build50 today</code>'
+      : '';
+    lines.push(`Combined odds: <b>${slip.combinedOdds.toFixed(2)}</b>${longshot}`);
+  }
   lines.push('');
 
   let shown = 0;
@@ -664,15 +669,32 @@ async function onBuild(rawArgs, chatId, tg) {
 
     const noEdgeNote = cands[0].score <= 0.005;
 
+    // every non-obvious market gets its name in front of the outcome —
+    // "No" alone means nothing; "BTTS · No" is a bet you can read
+    const MARKET_PREFIX = {
+      16: 'Asian handicap', 29: 'BTTS', 45: 'Correct score', 15: 'Winning margin',
+      31: 'Home clean sheet', 32: 'Away clean sheet',
+      19: 'Team total', 20: 'Team total', 21: 'Exact goals', 25: 'Goal range',
+      30: 'Teams to score', 27: 'Home odd/even', 28: 'Away odd/even',
+      33: 'Win to nil', 34: 'Win to nil',
+      35: '1X2 & BTTS', 37: '1X2 & O/U', 546: 'Double chance & BTTS', 547: 'Double chance & O/U',
+      854: 'Team or O/U', 855: 'Team or O/U', 856: 'Team or O/U', 857: 'Team or O/U',
+      858: 'Team or O/U', 859: 'Team or O/U', 860: 'Team or BTTS', 861: 'Team or BTTS', 862: 'Team or BTTS',
+      166: 'Corners', 162: 'Corners 1X2', 800063: 'Cards',
+      26: 'Odd/Even', 36: 'O/U & BTTS', 10: 'Double chance',
+    };
     const legs = chosen.map((c) => {
       const { ev, p } = c;
       let pickLabel;
-      if (p.family === 'ANCHOR') {
+      if (p.family === 'ANCHOR' && String(p.marketId) === '11') {
+        pickLabel = `Draw no bet · ${/^home$/i.test(p.outcomeDesc) ? ev.homeTeamName : ev.awayTeamName}`;
+      } else if (p.family === 'ANCHOR') {
         if (/^home$/i.test(p.outcomeDesc)) pickLabel = `${ev.homeTeamName} to win`;
         else if (/^away$/i.test(p.outcomeDesc)) pickLabel = `${ev.awayTeamName} to win`;
         else pickLabel = p.outcomeDesc; // Draw, Home or Draw, etc.
       } else {
-        pickLabel = p.outcomeDesc; // Over 2.5, Odd, Over 2.5 & Yes…
+        const pref = MARKET_PREFIX[String(p.marketId)];
+        pickLabel = pref ? `${pref} · ${p.outcomeDesc}` : p.outcomeDesc;
       }
       return {
         status: 'resolved',

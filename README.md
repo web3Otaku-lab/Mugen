@@ -26,6 +26,8 @@ Supported picks (text slips): team wins · over/under · double chance (1x, x2, 
 
 Build-only markets (come through /build automatically): odd/even · O/U & BTTS combo · teams-to-score · win-to-nil · team odd/even · 1X2 & GG · 1X2 & O/U · DC & GG · DC & O/U · team-or-O/U · team-or-GG · corners 1X2
 
+Confidence gate: /build auto-composes only high-confidence families. Correct score, winning margin, exact goals and goal range are text-slip picks (never auto-composed) — scoreline edges from a1X2-only model are overconfidence, not research. SRL/virtual leagues are excluded from builds too.
+
 ## The math brain (`model.js`)
 
 - **Anchor:**1X2 market (sharpest) → fit Negative-Binomial goal lambdas per team

@@ -671,13 +671,23 @@ const REL_TENSION_GATE = 0.1; // |event bias − board median| beyond this = mod
 
 // ---------- /build candidate generation ----------
 // Rank every scorable pick by edge (mispricing), anchors last-resort.
+// Confidence gate: scoreline bets (exact score, winning margin, exact/
+// range goals) are auto-recommended ONLY from a model that has seen the
+// board's1X2 — Poisson-vs-book gaps on26-way score markets are
+// overconfidence artifacts, not researched edges. They stay fully
+// available via text slips (user's choice), never auto-composed.
+const BUILD_EXCLUDED = new Set(['CS', 'WM', 'EXACT', 'RANGE']);
+
 function buildCandidates(events) {
   const cands = [];
   const center = boardCenter(events);
   for (const ev of events || []) {
+    // SRL/virtual football: no real team form exists to model against
+    if (/SRL|virtual/i.test(String(ev.tournament || ''))) continue;
     const sc = scoreEvent(ev);
     const extremeTension = Math.abs((sc.bias || 0) - center) > REL_TENSION_GATE;
     for (const p of sc.picks) {
+      if (BUILD_EXCLUDED.has(p.family)) continue;
       // extreme anchor-vs-totals tension = model unreliable here:
       // keep anchors (fair by construction), drop derived "edges"
       if (p.family !== 'ANCHOR' && extremeTension) continue;
