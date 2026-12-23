@@ -22,7 +22,9 @@ and scores everything with a goals model. **It prepares — you place the bet.**
 | `/status` | Engine health (uptime, fixtures cache, pending slips) |
 | `/help` | Usage |
 
-Supported picks: team wins · over/under · double chance (1x, x2, 12) · draw · draw-no-bet
+Supported picks (text slips): team wins · over/under · double chance (1x, x2, 12) · draw · draw-no-bet · BTTS ("btts yes" / "btts no" / "gg" / "ng") · Asian handicap ("handicap -1.5") · correct score ("score 2:1") · winning margin ("winning margin home by 2") · clean sheet ("clean sheet yes") · team totals ("total over 1.5") · exactly N goals · goal range ("goal range 2-3") · corners ("corners over 9.5") · cards ("cards 4+")
+
+Build-only markets (come through /build automatically): odd/even · O/U & BTTS combo · teams-to-score · win-to-nil · team odd/even · 1X2 & GG · 1X2 & O/U · DC & GG · DC & O/U · team-or-O/U · team-or-GG · corners 1X2
 
 ## The math brain (`model.js`)
 
@@ -68,5 +70,7 @@ GitHub + Render (Frankfurt region recommended). Secrets → Render **Environment
 - ✅ M3: math brain (NB model, edges, /swap, /stats)
 - ✅ M4: AI layer (Gemini: screenshots, /ask, natural language)
 - ✅ M5: learning loop (/track auto-tracking, results feed, calibration)
+- ✅ Wave1: BTTS on the board — market 29 fetched, model-probability (grid bothScore), text parsing ("btts yes/no", "gg", "ng"), settlement
+- ✅ MEGA: full modelable board — Asian handicap, correct score, winning margin, clean sheets, team totals, exact goals, goal ranges, teams-to-score, win-to-nil, team odd/even, all combo families (1X2&GG, DC&OU, team-or-X), corners & cards (5DollarFootballAPI stats key: FOOTBALL_STATS_KEY, top-5 leagues, settle from real counts)
 
 Not affiliated with SportyBet. 18+. Personal use.

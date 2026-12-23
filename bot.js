@@ -9,6 +9,7 @@
 
 const { fetchFixtures, createBooking, readBooking, getEventBrief } = require('./sportybet');
 const track = require('./track');
+const stats = require('./stats');
 const { resolveSlip } = require('./parser');
 const gemini = require('./gemini');
 const model = require('./model');
@@ -31,7 +32,10 @@ async function getEvents(region) {
   if (cache.inflight && cache.region === region) return cache.inflight;
   cache.region = region;
   cache.inflight = fetchFixtures({ region })
-    .then((events) => {
+    .then(async (events) => {
+      // corners/cards pricing rates (top-5 leagues, stats key) — best-effort,
+      // never blocks fixtures: without the key those markets just don't score
+      try { await stats.attachStats(events); } catch (e) { console.error('stats attach skipped:', e.message); }
       cache.events = events;
       cache.ts = Date.now();
       cache.inflight = null;
@@ -130,7 +134,8 @@ const HELP = `🧠 <b>MUGEN</b> — your personal slip assistant
 <b>Build slips</b>
 Send text (or <code>/slip</code>):
 <code>Inter win
-Inter vs Lazio over 2.5</code>
+Inter vs Lazio over 2.5
+Aston Villa btts yes</code>
 <code>/build 1000</code> — slip with combined odds ≥ target
 <code>/build 50 today</code> · <code>/build 100 tomorrow</code> · <code>/build 20 tonight</code> · <code>/build 300 week</code> — only games in that window
 <code>/build 10 games</code> — N best games instead of an odds target (add a window: <code>/build 10 games today</code>)
@@ -152,7 +157,7 @@ Inter vs Lazio over 2.5</code>
 <b>Other</b>
 <code>/status</code> — engine health
 
-Supported in text slips: wins · over/under · double chance · draw · draw-no-bet
+Supported in text slips: wins · over/under · double chance · draw · draw-no-bet · btts · handicap · correct score · winning margin · clean sheet · team totals · exactly N goals · goal range · corners · cards
 
 I prepare slips — <i>you</i> place the bet. Not affiliated with SportyBet. 18+.`;
 
@@ -890,7 +895,7 @@ async function onTrack(chatId, tg) {
         { parse_mode: 'HTML' }
       );
     }
-    await track.settleChat(chatId, getEventBrief);
+    await track.settleChat(chatId, getEventBrief, stats.fixtureStats);
     const s = track.summarize(track.forChat(chatId));
 
     const lines = [

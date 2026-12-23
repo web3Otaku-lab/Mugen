@@ -88,6 +88,12 @@ function settleLeg(pick, h, a, home, away) {
     }
     return null;
   }
+  if (pick.type === 'BTTS') {
+    const side = String(pick.bttsSide || '').toLowerCase();
+    if (side !== 'yes' && side !== 'no') return null;
+    const both = h > 0 && a > 0;
+    return (side === 'yes') === both ? 'won' : 'lost';
+  }
   if (pick.type === 'OE') {
     const isOdd = total % 2 === 1;
     return (pick.oddEven === 'Odd') === isOdd ? 'won' : 'lost';
@@ -100,6 +106,102 @@ function settleLeg(pick, h, a, home, away) {
     const bothScore = h > 0 && a > 0;
     const ggOk = pick.gg === bothScore;
     return ouOk && ggOk ? 'won' : 'lost';
+  }
+  // ---- mega-menu settlement (all from the final score) ----
+  if (pick.type === 'AH') {
+    const line = parseFloat(pick.line);
+    if (!Number.isFinite(line)) return null;
+    const mine = pick.side === 'Away' ? a + line : h + line;
+    const other = pick.side === 'Away' ? h : a;
+    if (mine === other) return 'push';
+    return mine > other ? 'won' : 'lost';
+  }
+  if (pick.type === 'CS') return `${h}:${a}` === String(pick.score || '').replace(/\s/g, '') ? 'won' : 'lost';
+  if (pick.type === 'WM') {
+    const c = String(pick.call || '');
+    const d = h - a;
+    if (/^draw$/i.test(c)) return d === 0 ? 'won' : 'lost';
+    const m = /^(home|away) by (\d)(\+)?$/i.exec(c);
+    if (!m) return null;
+    const sign = /^home$/i.test(m[1]) ? 1 : -1;
+    const n = +m[2], plus = !!m[3];
+    const md = d * sign;
+    return plus ? (md >= n ? 'won' : 'lost') : (md === n ? 'won' : 'lost');
+  }
+  if (pick.type === 'SHEET') {
+    const sheet = pick.home ? a === 0 : h === 0;
+    return (!!pick.yes) === sheet ? 'won' : 'lost';
+  }
+  if (pick.type === 'TOTEAM') {
+    const line = parseFloat(pick.line);
+    if (!Number.isFinite(line)) return null;
+    const g = pick.side === 'Away' ? a : h;
+    if (Number.isInteger(line) && g === line) return 'push';
+    return (pick.dir === 'Over') === (g > line) ? 'won' : 'lost';
+  }
+  if (pick.type === 'EXACT') {
+    const c = String(pick.n || '');
+    const tot = h + a;
+    if (/\+$/.test(c)) return tot >= parseInt(c, 10) ? 'won' : 'lost';
+    return tot === parseInt(c, 10) ? 'won' : 'lost';
+  }
+  if (pick.type === 'RANGE') {
+    const c = String(pick.r || '');
+    const tot = h + a;
+    if (/^\d+\+$/.test(c)) return tot >= parseInt(c, 10) ? 'won' : 'lost';
+    const rr = /^(\d+)-(\d+)$/.exec(c);
+    if (!rr) return null;
+    return (tot >= +rr[1] && tot <= +rr[2]) ? 'won' : 'lost';
+  }
+  if (pick.type === 'TTTS') {
+    const hs = h > 0, as = a > 0;
+    const c = String(pick.call || '').toLowerCase();
+    if (c === 'none') return (!hs && !as) ? 'won' : 'lost';
+    if (c === 'only home') return (hs && !as) ? 'won' : 'lost';
+    if (c === 'only away') return (!hs && as) ? 'won' : 'lost';
+    if (c.startsWith('both')) return (hs && as) ? 'won' : 'lost';
+    return null;
+  }
+  if (pick.type === 'TEAME') {
+    const g = pick.side === 'Away' ? a : h;
+    return (pick.oddEven === 'Odd') === (g % 2 === 1) ? 'won' : 'lost';
+  }
+  if (pick.type === 'NIL') {
+    const winNil = pick.home ? (h > a && a === 0) : (a > h && h === 0);
+    return (!!pick.yes) === winNil ? 'won' : 'lost';
+  }
+  if (pick.type === 'RGC') {
+    const res = pick.side === 'home' ? h > a : pick.side === 'draw' ? h === a : a > h;
+    return (res && ((h > 0 && a > 0) === !!pick.gg)) ? 'won' : 'lost';
+  }
+  if (pick.type === 'ROC') {
+    const line = parseFloat(pick.line);
+    if (!Number.isFinite(line)) return null;
+    if (h + a === line) return 'push';
+    const res = pick.side === 'home' ? h > a : pick.side === 'draw' ? h === a : a > h;
+    return (res && ((pick.dir === 'Over') === (h + a > line))) ? 'won' : 'lost';
+  }
+  if (pick.type === 'DGC') {
+    const covers = pick.dc === 'home/draw' ? h >= a : pick.dc === 'home/away' ? h !== a : a >= h;
+    return (covers && ((h > 0 && a > 0) === !!pick.gg)) ? 'won' : 'lost';
+  }
+  if (pick.type === 'DOC') {
+    const line = parseFloat(pick.line);
+    if (!Number.isFinite(line)) return null;
+    if (h + a === line) return 'push';
+    const covers = pick.dc === 'home/draw' ? h >= a : pick.dc === 'home/away' ? h !== a : a >= h;
+    return (covers && ((pick.dir === 'Over') === (h + a > line))) ? 'won' : 'lost';
+  }
+  if (pick.type === 'UNI') {
+    const t = pick.term === 'home' ? h > a : pick.term === 'draw' ? h === a : a > h;
+    let cond = t;
+    if (pick.gg) cond = cond || (h > 0 && a > 0);
+    if (pick.line != null) {
+      const line = parseFloat(pick.line);
+      if (!Number.isFinite(line)) return null;
+      cond = cond || (pick.dir === 'Over' ? h + a > line : h + a < line);
+    }
+    return (!!pick.yes) === cond ? 'won' : 'lost';
   }
   return null;
 }
@@ -132,6 +234,11 @@ function pickFromModel(p) {
     return null;
   }
   if (mid === '26') return { type: 'OE', oddEven: d.includes('odd') ? 'Odd' : 'Even' };
+  if (mid === '29') {
+    if (d.startsWith('yes')) return { type: 'BTTS', bttsSide: 'Yes' };
+    if (d.startsWith('no')) return { type: 'BTTS', bttsSide: 'No' };
+    return null;
+  }
   if (mid === '36') {
     const m = desc.match(/(over|under)\s*([\d.]+)\s*&\s*(yes|no)/i);
     if (m) {
@@ -144,7 +251,88 @@ function pickFromModel(p) {
     }
     return null;
   }
-  return null; // handicap / unknown → stays pending (honest, never guessed)
+  const cap = (s) => String(s)[0].toUpperCase() + String(s).slice(1).toLowerCase();
+  if (mid === '16') {
+    const m = desc.match(/(home|away)\s*\(\s*([+-]?[\d.]+)\s*\)/i);
+    if (m) return { type: 'AH', side: cap(m[1]), line: parseFloat(m[2]) };
+    return null;
+  }
+  if (mid === '45') return /^\d{1,2}:\d{1,2}$/.test(desc) ? { type: 'CS', score: desc } : null;
+  if (mid === '15') {
+    if (/^(home|away) by \d+\+?$/i.test(desc) || /^draw$/i.test(desc)) return { type: 'WM', call: desc };
+    return null;
+  }
+  if (mid === '31' || mid === '32') return { type: 'SHEET', home: mid === '31', yes: d.startsWith('yes') };
+  if (mid === '19' || mid === '20') {
+    const m = desc.match(/(over|under)\s*([\d.]+)/i);
+    if (m) return { type: 'TOTEAM', side: mid === '19' ? 'Home' : 'Away', dir: cap(m[1]), line: parseFloat(m[2]) };
+    return null;
+  }
+  if (mid === '21') return { type: 'EXACT', n: desc };
+  if (mid === '25') return { type: 'RANGE', r: desc };
+  if (mid === '30') return { type: 'TTTS', call: desc };
+  if (mid === '27' || mid === '28') return { type: 'TEAME', side: mid === '27' ? 'Home' : 'Away', oddEven: d.startsWith('odd') ? 'Odd' : 'Even' };
+  if (mid === '33' || mid === '34') return { type: 'NIL', home: mid === '33', yes: d.startsWith('yes') };
+  if (mid === '35') {
+    const m = desc.match(/^(home|draw|away)\s*&\s*(yes|no)$/i);
+    if (m) return { type: 'RGC', side: m[1].toLowerCase(), gg: m[2].toLowerCase() === 'yes' };
+    return null;
+  }
+  if (mid === '37') {
+    const m = desc.match(/^(home|draw|away)\s*&\s*(over|under)\s*([\d.]+)/i);
+    if (m) return { type: 'ROC', side: m[1].toLowerCase(), dir: cap(m[2]), line: parseFloat(m[3]) };
+    return null;
+  }
+  if (mid === '546') {
+    const m = desc.match(/^(home\/draw|home\/away|draw\/away)\s*&\s*(yes|no)$/i);
+    if (m) return { type: 'DGC', dc: m[1].toLowerCase(), gg: m[2].toLowerCase() === 'yes' };
+    return null;
+  }
+  if (mid === '547') {
+    const m = desc.match(/^(home\/draw|home\/away|draw\/away)\s*&\s*(over|under)\s*([\d.]+)/i);
+    if (m) return { type: 'DOC', dc: m[1].toLowerCase(), dir: cap(m[2]), line: parseFloat(m[3]) };
+    return null;
+  }
+  if (['854', '855', '856', '857', '858', '859'].includes(mid)) {
+    const md = String(p.marketDesc || '');
+    const tm = /^(home team|draw|away)\s+or\s+(over|under)/i.exec(md);
+    if (tm) {
+      const lm = md.match(/(over|under)\s*([\d.]+)/i);
+      return {
+        type: 'UNI',
+        term: tm[1].toLowerCase() === 'home team' ? 'home' : tm[1].toLowerCase(),
+        dir: cap(tm[2]),
+        line: lm ? parseFloat(lm[2]) : null,
+        yes: d.startsWith('yes'),
+      };
+    }
+    return null;
+  }
+  if (['860', '861', '862'].includes(mid)) {
+    const md = String(p.marketDesc || '');
+    const tm = /^(home team|draw|away)\s+or\s*gg$/i.exec(md);
+    if (tm) {
+      return {
+        type: 'UNI',
+        term: tm[1].toLowerCase() === 'home team' ? 'home' : tm[1].toLowerCase(),
+        gg: true,
+        yes: d.startsWith('yes'),
+      };
+    }
+    return null;
+  }
+  if (mid === '166') {
+    const m = desc.match(/(over|under)\s*([\d.]+)/i);
+    if (m) return { type: 'CORNU', dir: cap(m[1]), line: parseFloat(m[2]) };
+    return null;
+  }
+  if (mid === '162') return { type: 'CORN1X2', side: d.startsWith('home') ? 'Home' : d.startsWith('draw') ? 'Draw' : 'Away' };
+  if (mid === '800063') {
+    const m = desc.match(/(\d+)\+/);
+    if (m) return { type: 'CARDS', min: parseInt(m[1], 10) };
+    return null;
+  }
+  return null; // unknown → stays pending (honest, never guessed)
 }
 
 function applyResult(leg, brief) {
@@ -160,12 +348,55 @@ function applyResult(leg, brief) {
 }
 
 // settle every kicked-off, unsettled leg of this chat; fetchBrief(eventId)
-async function settleChat(chatId, fetchBrief) {
+// Corners/cards settle from the stats feed (counts), not the score feed.
+function isStatsPick(pick) {
+  const t = pick && pick.type;
+  return t === 'CORNU' || t === 'CORN1X2' || t === 'CARDS';
+}
+function settleStatsLeg(pick, st) {
+  if (!pick || !st) return null;
+  if (pick.type === 'CORNU') {
+    const line = parseFloat(pick.line);
+    if (!Number.isFinite(line)) return null;
+    const tot = st.cH + st.cA;
+    if (tot === line) return 'push';
+    return (pick.dir === 'Over') === (tot > line) ? 'won' : 'lost';
+  }
+  if (pick.type === 'CORN1X2') {
+    if (st.cH === st.cA) return pick.side === 'Draw' ? 'won' : 'lost';
+    return (pick.side === 'Home') === (st.cH > st.cA) ? 'won' : 'lost';
+  }
+  if (pick.type === 'CARDS') {
+    const min = parseInt(pick.min, 10);
+    if (!Number.isFinite(min)) return null;
+    return st.kH + st.kA >= min ? 'won' : 'lost';
+  }
+  return null;
+}
+
+async function settleChat(chatId, fetchBrief, fetchStats) {
   const now = Date.now();
   for (const t of forChat(chatId)) {
     for (const leg of t.legs || []) {
       if (leg.result) continue;
       if ((leg.kickoff || 0) > now) continue; // not kicked off yet
+      if (isStatsPick(leg.pick)) {
+        if (!fetchStats) continue;
+        let counts = null;
+        try {
+          counts = await fetchStats(leg);
+        } catch {
+          continue; // rate-limit / upstream blip → try again next /track
+        }
+        if (!counts) continue; // not finished / outside stats coverage → honest pending
+        const r = settleStatsLeg(leg.pick, counts);
+        if (!r) continue;
+        leg.score = leg.pick.type === 'CARDS'
+          ? `cards ${counts.kH + counts.kA}`
+          : `corners ${counts.cH}:${counts.cA}`;
+        leg.result = r;
+        continue;
+      }
       let brief = endedCache.get(leg.eventId);
       if (!brief) {
         try {

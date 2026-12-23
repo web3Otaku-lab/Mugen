@@ -86,6 +86,83 @@ function parseSegment(seg) {
     s = s.replace(oddsM[0], ' ');
   }
 
+  // ---- mega-menu text syntaxes (keyword-guarded, consume their full match) ----
+
+  // Corners O/U — "corners over 9.5" (must precede generic O/U)
+  const cornM = s.match(/\bcorners?\s+(over|under)\s+(\d{1,2}(?:\.\d+)?)\b/i);
+  if (cornM && !p.type) {
+    p.type = 'CORNU';
+    p.cDir = cornM[1][0].toUpperCase() + cornM[1].slice(1).toLowerCase();
+    p.cLine = parseFloat(cornM[2]);
+    s = s.replace(cornM[0], ' ');
+  }
+
+  // Team total — "total over 1.5" (team comes from the team hint; must precede O/U)
+  const ttM = !p.type && s.match(/\btotal\s+(over|under)\s+(\d{1,2}(?:\.\d+)?)\b/i);
+  if (ttM) {
+    p.type = 'TOTEAM';
+    p.tDir = ttM[1][0].toUpperCase() + ttM[1].slice(1).toLowerCase();
+    p.tLine = parseFloat(ttM[2]);
+    s = s.replace(ttM[0], ' ');
+  }
+
+  // Cards — "cards 4+"
+  const cardsM = !p.type && s.match(/\bcards?\s+(\d{1,2})\s*\+/i);
+  if (cardsM) {
+    p.type = 'CARDS';
+    p.cardsMin = parseInt(cardsM[1], 10);
+    s = s.replace(cardsM[0], ' ');
+  }
+
+  // Asian Handicap — "handicap -1.5" / "ah +1" (side = team hint)
+  const ahM = !p.type && s.match(/\b(?:handicap|ah)\s*([+-]?\d{1,2}(?:\.\d+)?)\b/i);
+  if (ahM) {
+    p.type = 'AH';
+    p.ahLine = parseFloat(ahM[1]);
+    s = s.replace(ahM[0], ' ');
+  }
+
+  // Correct score — "correct score 2:1" / "score 2:1"
+  const csM = !p.type && s.match(/\b(?:correct\s+)?score\s+(\d{1,2}\s*:\s*\d{1,2})\b/i);
+  if (csM) {
+    p.type = 'CS';
+    p.csScore = csM[1].replace(/\s/g, '');
+    s = s.replace(csM[0], ' ');
+  }
+
+  // Winning margin — "winning margin home by 2" / "wm draw"
+  const wmM = !p.type && s.match(/\b(?:winning\s+margin|wm)\s+(home\s+by\s+\d+\+?|away\s+by\s+\d+\+?|draw)\b/i);
+  if (wmM) {
+    p.type = 'WM';
+    p.wmCall = wmM[1].replace(/\s+/g, ' ').toLowerCase();
+    s = s.replace(wmM[0], ' ');
+  }
+
+  // Clean sheet — "clean sheet yes/no" with optional home/away word (side falls back to team hint)
+  const shM = !p.type && s.match(/\b(home|away)?\s*clean\s+sheet(?:\s+(yes|no))?\b/i);
+  if (shM && (shM[1] || shM[2] || /clean/i.test(s))) {
+    p.type = 'SHEET';
+    p.sheetHome = shM[1] ? /^home$/i.test(shM[1]) : null; // null → resolved from team hint
+    p.sheetYes = shM[2] ? /^yes$/i.test(shM[2]) : true;
+    s = s.replace(shM[0], ' ');
+  }
+
+  // Exact goals — "exactly 3 goals" / "exact goals 6+"
+  const exM = !p.type && s.match(/\bexactly\s+(\d{1,2})\s+goals?\b|\bexact\s+goals?\s+(\d{1,2}\+?)(?=\s|$)/i);
+  if (exM) {
+    p.type = 'EXACT';
+    p.exN = exM[1] ? exM[1] : exM[2];
+    s = s.replace(exM[0], ' ');
+  }
+
+  // Goal range — "goal range 2-3" / "goal range 7+"
+  const rgM = !p.type && s.match(/\bgoal\s+range\s+(\d{1,2}\s*-\s*\d{1,2}|\d{1,2}\+)(?=\s|$)/i);
+  if (rgM) {
+    p.type = 'RANGE';
+    p.rgR = rgM[1].replace(/\s/g, '');
+    s = s.replace(rgM[0], ' ');
+  }
+
   // Over / Under
   const ouM = s.match(/\b(over|under)\b\s*[-:]?\s*(\d{1,2}(?:\.\d+)?)\b/i);
   if (ouM) {
@@ -95,11 +172,28 @@ function parseSegment(seg) {
     s = s.replace(ouM[0], ' ');
   }
 
-  // BTTS — recognized but unsupported for now
-  const bttsM = s.match(/\b(btts|both\s+teams\s+to\s+score|gg\/ng)\b/i);
-  if (bttsM && !p.type) {
-    p.unsupported = 'Both-teams-to-score picks aren\'t supported yet — try 1X2, over/under, double chance or draw-no-bet.';
-    s = s.replace(bttsM[0], ' ');
+  // BTTS (market 29): "btts yes" / "both teams to score no" / "gg" / "ng"
+  if (!p.type) {
+    const bttsM = s.match(/\b(btts|both\s+teams\s+to\s+score|gg\/ng)\b/i);
+    const ggM = bttsM ? null : s.match(/\b(gg|ng)\b/i);
+    const mM = bttsM || ggM;
+    if (mM) {
+      const token = mM[1].toLowerCase();
+      const ynM = s.match(/\b(yes|no)\b/i);
+      const side = ynM
+        ? (ynM[1].toLowerCase() === 'yes' ? 'Yes' : 'No')
+        : token === 'gg' ? 'Yes'
+        : token === 'ng' ? 'No'
+        : null;
+      if (side) {
+        p.type = 'BTTS';
+        p.bttsSide = side;
+        s = s.replace(mM[0], ' ').replace(/\b(yes|no)\b/i, ' ');
+      } else {
+        p.unsupported = 'BTTS needs a side: write "btts yes" or "btts no".';
+        s = s.replace(mM[0], ' ');
+      }
+    }
   }
 
   // Double chance codes: 1x / x1 / 12 / 2x / x2
@@ -265,12 +359,96 @@ function findOutcome(ev, pick, swapped) {
     }
     return null;
   }
+  if (pick.type === 'BTTS') {
+    const m = markets.find((m) => /^gg\/ng$/i.test(m.desc) || /both teams to score/i.test(m.desc));
+    const want = String(pick.bttsSide || '').toLowerCase();
+    const o = m && (m.outcomes || []).find((o) => o.desc.toLowerCase() === want);
+    return o ? { market: m, outcome: o } : null;
+  }
+  if (pick.type === 'AH') {
+    const L = parseFloat(pick.ahLine);
+    if (!Number.isFinite(L)) return null;
+    const side = pick.side === 'Away' ? 'Away' : 'Home';
+    const mktLine = side === 'Home' ? L : -L; // market desc carries the HOME line
+    for (const m of markets) {
+      if (!/^asian handicap/i.test(m.desc)) continue;
+      const ml = (m.desc.match(/(-?\d+(?:\.\d+)?)\s*$/) || [])[1];
+      if (ml == null || Math.abs(parseFloat(ml) - mktLine) > 1e-9) continue;
+      const o = (m.outcomes || []).find((o) => {
+        const mm = /^(home|away)\s*\(\s*([+-]?\d+(?:\.\d+)?)\s*\)$/i.exec(o.desc);
+        return mm && mm[1].toLowerCase() === side.toLowerCase() && Math.abs(parseFloat(mm[2]) - L) < 1e-9;
+      });
+      if (o) return { market: m, outcome: o, specifier: m.specifier || null };
+    }
+    return null;
+  }
+  if (pick.type === 'CS') {
+    const m = markets.find((m) => /^correct score$/i.test(m.desc));
+    const want = String(pick.csScore || '').replace(/\s/g, '');
+    const o = m && (m.outcomes || []).find((o) => o.desc.replace(/\s/g, '') === want);
+    return o ? { market: m, outcome: o } : null;
+  }
+  if (pick.type === 'WM') {
+    const m = markets.find((m) => /^winning margin/i.test(m.desc));
+    const want = String(pick.wmCall || '').toLowerCase();
+    const o = m && (m.outcomes || []).find((o) => o.desc.toLowerCase() === want);
+    return o ? { market: m, outcome: o, specifier: m.specifier || null } : null;
+  }
+  if (pick.type === 'SHEET') {
+    const home = pick.sheetHome == null ? (pick.side !== 'Away') : !!pick.sheetHome;
+    const want = pick.sheetYes === false ? 'no' : 'yes';
+    const m = markets.find((m) => home ? /^home team clean sheet$/i.test(m.desc) : /^away team clean sheet$/i.test(m.desc));
+    const o = m && (m.outcomes || []).find((o) => o.desc.toLowerCase() === want);
+    return o ? { market: m, outcome: o } : null;
+  }
+  if (pick.type === 'TOTEAM') {
+    const team = pick.side === 'Away' ? ev.awayTeamName : ev.homeTeamName;
+    const want = `${pick.tDir} ${pick.tLine}`;
+    for (const m of markets) {
+      if (!/over\/under$/i.test(m.desc) || /^over\/under$/i.test(m.desc)) continue;
+      if (!norm(m.desc).startsWith(norm(team))) continue;
+      const o = (m.outcomes || []).find((o) => o.desc.toLowerCase() === want.toLowerCase());
+      if (o) return { market: m, outcome: o, specifier: m.specifier || null };
+    }
+    return null;
+  }
+  if (pick.type === 'EXACT') {
+    const m = markets.find((m) => /^exact goals$/i.test(m.desc));
+    const o = m && (m.outcomes || []).find((o) => o.desc === String(pick.exN));
+    return o ? { market: m, outcome: o, specifier: m.specifier || null } : null;
+  }
+  if (pick.type === 'RANGE') {
+    const m = markets.find((m) => /^goal range$/i.test(m.desc));
+    const o = m && (m.outcomes || []).find((o) => o.desc === String(pick.rgR));
+    return o ? { market: m, outcome: o, specifier: m.specifier || null } : null;
+  }
+  if (pick.type === 'CORNU') {
+    const want = `${pick.cDir} ${pick.cLine}`;
+    const m = markets.find((m) => /^corners\s*-\s*over\/under$/i.test(m.desc));
+    const o = m && (m.outcomes || []).find((o) => o.desc.toLowerCase() === want.toLowerCase());
+    return o ? { market: m, outcome: o, specifier: m.specifier || null } : null;
+  }
+  if (pick.type === 'CARDS') {
+    const m = markets.find((m) => /^match cards$/i.test(m.desc));
+    const o = m && (m.outcomes || []).find((o) => o.desc === `${pick.cardsMin}+`);
+    return o ? { market: m, outcome: o } : null;
+  }
   return null;
 }
 
 function labelFor(pick, ev) {
   const teams = ev ? `${ev.homeTeamName} vs ${ev.awayTeamName}` : pick.raw;
   if (pick.type === 'OU') return `${pick.ouDir} ${pick.line}`;
+  if (pick.type === 'BTTS') return `BTTS ${pick.bttsSide}`;
+  if (pick.type === 'AH') return `Handicap ${pick.side === 'Away' ? 'Away' : 'Home'} ${pick.ahLine}`;
+  if (pick.type === 'CS') return `Score ${pick.csScore}`;
+  if (pick.type === 'WM') return `Winning margin ${pick.wmCall}`;
+  if (pick.type === 'SHEET') return `${pick.sheetHome == null && pick.side === 'Away' || pick.sheetHome ? 'Home' : 'Away'} clean sheet ${pick.sheetYes === false ? 'No' : 'Yes'}`;
+  if (pick.type === 'TOTEAM') return `${pick.side === 'Away' ? 'Away' : 'Home'} total ${pick.tDir} ${pick.tLine}`;
+  if (pick.type === 'EXACT') return `Exactly ${pick.exN} goals`;
+  if (pick.type === 'RANGE') return `Goals ${pick.rgR}`;
+  if (pick.type === 'CORNU') return `Corners ${pick.cDir} ${pick.cLine}`;
+  if (pick.type === 'CARDS') return `Cards ${pick.cardsMin}+`;
   if (pick.type === 'DRAW') return 'Draw';
   if (pick.type === 'DNB') return `Draw no bet (${pick.side || 'Home'})`;
   if (pick.type === 'DC') {
@@ -367,13 +545,27 @@ function resolveSlip(text, events) {
       status: 'resolved',
       raw: pick.raw,
       // structured pick — M5 results feed settles against this
-      pick: {
-        type: pickWithSide.type,
-        side: pickWithSide.side || null,
-        line: pickWithSide.line ?? null,
-        ouDir: pickWithSide.ouDir || null,
-        dcCode: pickWithSide.dcCode ?? null,
-      },
+      // structured pick — normalized to the names settleLeg reads
+      // (pickFromModel emits the same names for build/swap legs)
+      pick: (() => {
+        const pw = pickWithSide;
+        return {
+          type: pw.type,
+          side: pw.side || null,
+          line: pw.type === 'AH' ? pw.ahLine : pw.type === 'TOTEAM' ? pw.tLine : pw.type === 'CORNU' ? pw.cLine : pw.line ?? null,
+          ouDir: pw.ouDir || null,
+          dcCode: pw.dcCode ?? null,
+          bttsSide: pw.bttsSide ?? null,
+          score: pw.csScore ?? null,
+          call: pw.wmCall ?? null,
+          home: pw.type === 'SHEET' ? (pw.sheetHome != null ? pw.sheetHome : pw.side !== 'Away') : null,
+          yes: pw.type === 'SHEET' ? pw.sheetYes !== false : null,
+          dir: pw.tDir || pw.cDir || null,
+          n: pw.exN ?? null,
+          r: pw.rgR ?? null,
+          min: pw.cardsMin ?? null,
+        };
+      })(),
       eventId: ev.eventId,
       home: ev.homeTeamName,
       away: ev.awayTeamName,

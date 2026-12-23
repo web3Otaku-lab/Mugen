@@ -14,7 +14,7 @@ const UA =
 
 // Markets we pull. Verified live: 1=1X2, 18=Over/Under, 10=Double
 // Chance, 11=Draw No Bet, 14=Handicap, 26=Odd/Even, 36=OU+BTTS, 60100=2UP
-const MARKET_IDS = '1,18,10,11,26,36,14,60100';
+const MARKET_IDS = '1,18,10,11,26,36,14,60100,29,16,45,15,31,32,19,20,21,25,30,27,28,33,34,35,37,546,547,854,855,856,857,858,859,860,861,862,166,162,800063';
 
 const REGIONS = ['ng', 'gh', 'ke', 'tz', 'ug', 'zm'];
 

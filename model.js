@@ -173,6 +173,21 @@ function bothScore(lh, la) {
   return s;
 }
 
+// Generic sum over the joint score matrix: Σ pH[i]·pA[j]·fn(i,j).
+// Every new market family is one predicate on this grid.
+function matrixSum(lh, la, fn) {
+  const [pH, pA] = jointPMFs(lh, la);
+  let s = 0;
+  for (let i = 0; i <= MAX_G; i++) {
+    if (pH[i] < 1e-14) continue;
+    for (let j = 0; j <= MAX_G; j++) {
+      if (pA[j] < 1e-14) continue;
+      s += pH[i] * pA[j] * fn(i, j);
+    }
+  }
+  return s;
+}
+
 // P(total vs line AND both/neither scored) — combo market (id 36)
 function comboProb(lh, la, line, over, bothYes) {
   const [pH, pA] = jointPMFs(lh, la);
@@ -222,13 +237,35 @@ function fairOf(outcomes, cover = 1) {
 
 function familyOf(m) {
   const d = String((m && m.desc) || '');
+  const id = String(m && m.id);
   if (/^1x2$/i.test(d) && !/2up/i.test(d)) return 'ANCHOR';
   if (/^double chance$/i.test(d)) return 'ANCHOR';
   if (/^draw no bet$/i.test(d)) return 'ANCHOR';
   if (/^over\/under$/i.test(d)) return 'OU';
   if (/^odd\/even$/i.test(d)) return 'ODDEVEN';
+  if (/^gg\/ng$/i.test(d) || /^both teams to score$/i.test(d) || /^btts$/i.test(d)) return 'BTTS';
   if (/over\/under\s*&\s*gg\/ng/i.test(d)) return 'COMBO';
-  return null; // handicaps, 2UP promo, etc. — not modeled (yet)
+  if (/^asian handicap/i.test(d)) return 'AH';
+  if (/^correct score$/i.test(d)) return 'CS';
+  if (/^winning margin/i.test(d)) return 'WM';
+  if (/^(home|away) team clean sheet$/i.test(d)) return 'SHEET';
+  if (id === '19') return 'TEAMOU_H';
+  if (id === '20') return 'TEAMOU_A';
+  if (/^exact goals$/i.test(d)) return 'EXACT';
+  if (/^goal range$/i.test(d)) return 'RANGE';
+  if (/^teams to score$/i.test(d)) return 'TTTS';
+  if (/^(home|away) team odd\/even$/i.test(d)) return 'TEAME';
+  if (/^(home|away) team to win to nil$/i.test(d)) return 'NIL';
+  if (/^1x2\s*&\s*gg\/ng$/i.test(d)) return 'RGGB';
+  if (/^1x2\s*&\s*over\/under/i.test(d)) return 'ROU';
+  if (/^double chance\s*&\s*gg\/ng$/i.test(d)) return 'DGGB';
+  if (/^double chance\s*&\s*over\/under/i.test(d)) return 'DOU';
+  if (/^(home team|draw|away)\s+or\s+(over|under)/i.test(d)) return 'OROU';
+  if (/^(home team|draw|away)\s+or\s*gg$/i.test(d)) return 'ORGG';
+  if (/^corners\s*-\s*over\/under$/i.test(d)) return 'CORNU';
+  if (/^corners\s*-\s*1x2$/i.test(d)) return 'CORN1X2';
+  if (/^match cards$/i.test(d)) return 'CARDS';
+  return null; // promos, half-time markets (no HT score in results), etc. — not modeled
 }
 
 function lineOf(m) {
@@ -267,6 +304,9 @@ function computeScoreEvent(ev) {
       fit = fitLambdas(fh.fair, fd.fair, fa.fair);
     }
   }
+  // corner/card model needs per-team rates from the stats feed (attached
+  // by the pool refresh when the stats key + top-5 league are available)
+  if (fit && ev.stats) fit = { ...fit, st: ev.stats };
 
   const picks = [];
   const margins = {}; // family -> [margin]
@@ -361,12 +401,178 @@ function modelProb(m, o, fit, fam) {
     const pOdd = totalOdd(lh, la);
     return /^odd/i.test(o.desc) ? pOdd : 1 - pOdd;
   }
+  if (fam === 'BTTS') {
+    const pYes = bothScore(lh, la);
+    return /^yes/i.test(o.desc) ? pYes : 1 - pYes;
+  }
   if (fam === 'COMBO') {
     const L = lineOf(m);
     if (L == null) return null;
     const over = /^over/i.test(o.desc);
     const bothYes = /&\s*yes/i.test(o.desc);
     return comboProb(lh, la, L, over, bothYes);
+  }
+  // ---- mega-menu families (all read sums off the same score grid) ----
+  const desc = String(o.desc);
+  if (fam === 'AH') {
+    const sm = String(m.specifier || '').match(/hcp=(-?[\d.]+)/) || String(m.desc || '').match(/Asian Handicap\s+(-?[\d.]+)/);
+    if (!sm) return null;
+    const base = parseFloat(sm[1]); // market line for the Home side
+    const homeSide = /^home/i.test(desc);
+    const line = homeSide ? base : -base; // "Away (+1.5)" inside the -1.5 market = away gets +1.5
+    return matrixSum(lh, la, (h, a) => (homeSide ? h + line > a : a + line > h) ? 1 : 0);
+  }
+  if (fam === 'CS') {
+    const sc = /^(\d{1,2})\s*:\s*(\d{1,2})$/.exec(desc);
+    if (!sc) return null;
+    const th = +sc[1], ta = +sc[2];
+    return matrixSum(lh, la, (h, a) => (h === th && a === ta) ? 1 : 0);
+  }
+  if (fam === 'WM') {
+    if (/^draw$/i.test(desc)) return matrixSum(lh, la, (h, a) => h === a ? 1 : 0);
+    const wm = /^(home|away) by (\d)(\+)?$/i.exec(desc);
+    if (!wm) return null;
+    const sign = /^home$/i.test(wm[1]) ? 1 : -1;
+    const n = +wm[2], plus = !!wm[3];
+    return matrixSum(lh, la, (h, a) => {
+      const d = (h - a) * sign;
+      return plus ? (d >= n ? 1 : 0) : (d === n ? 1 : 0);
+    });
+  }
+  if (fam === 'SHEET') {
+    const homeSheet = /^home/i.test(m.desc);
+    const p = matrixSum(lh, la, (h, a) => (homeSheet ? a === 0 : h === 0) ? 1 : 0);
+    return /^yes/i.test(desc) ? p : 1 - p;
+  }
+  if (fam === 'TEAMOU_H' || fam === 'TEAMOU_A') {
+    const L = lineOf(m);
+    if (L == null) return null;
+    const sideLH = fam === 'TEAMOU_H' ? lh : la;
+    return /^over/i.test(desc) ? totalOver(sideLH, 0, L) : totalUnder(sideLH, 0, L);
+  }
+  if (fam === 'EXACT') {
+    if (/\+$/.test(desc)) {
+      const lo = parseInt(desc, 10);
+      if (!Number.isFinite(lo)) return null;
+      return matrixSum(lh, la, (h, a) => h + a >= lo ? 1 : 0);
+    }
+    const k = parseInt(desc, 10);
+    if (!Number.isFinite(k)) return null;
+    return matrixSum(lh, la, (h, a) => h + a === k ? 1 : 0);
+  }
+  if (fam === 'RANGE') {
+    if (/^\d+\+$/.test(desc)) {
+      const lo = parseInt(desc, 10);
+      return matrixSum(lh, la, (h, a) => h + a >= lo ? 1 : 0);
+    }
+    const rr = /^(\d+)-(\d+)$/.exec(desc);
+    if (!rr) return null;
+    const lo = +rr[1], hi = +rr[2];
+    return matrixSum(lh, la, (h, a) => (h + a >= lo && h + a <= hi) ? 1 : 0);
+  }
+  if (fam === 'TTTS') {
+    const d2 = desc.toLowerCase();
+    return matrixSum(lh, la, (h, a) => {
+      const hs = h > 0, as = a > 0;
+      if (d2 === 'none') return (!hs && !as) ? 1 : 0;
+      if (d2 === 'only home') return (hs && !as) ? 1 : 0;
+      if (d2 === 'only away') return (!hs && as) ? 1 : 0;
+      if (d2.startsWith('both')) return (hs && as) ? 1 : 0;
+      return 0;
+    });
+  }
+  if (fam === 'TEAME') {
+    const isHome = String(m.id) === '27';
+    const wantOdd = /^odd/i.test(desc);
+    return matrixSum(lh, la, (h, a) => (((isHome ? h : a) % 2) === 1) === wantOdd ? 1 : 0);
+  }
+  if (fam === 'NIL') {
+    const isHome = /^home/i.test(m.desc);
+    const p = matrixSum(lh, la, (h, a) => isHome ? (h > a && a === 0) ? 1 : 0 : (a > h && h === 0) ? 1 : 0);
+    return /^yes/i.test(desc) ? p : 1 - p;
+  }
+  if (fam === 'RGGB') {
+    const mm = /^(home|draw|away)\s*&\s*(yes|no)$/i.exec(desc);
+    if (!mm) return null;
+    const side = mm[1].toLowerCase(), needGG = mm[2].toLowerCase() === 'yes';
+    return matrixSum(lh, la, (h, a) => {
+      const res = side === 'home' ? h > a : side === 'draw' ? h === a : a > h;
+      return (res && ((h > 0 && a > 0) === needGG)) ? 1 : 0;
+    });
+  }
+  if (fam === 'ROU') {
+    const L = lineOf(m);
+    const mm = /^(home|draw|away)\s*&\s*(over|under)/i.exec(desc);
+    if (L == null || !mm) return null;
+    const side = mm[1].toLowerCase(), over = mm[2].toLowerCase() === 'over';
+    return matrixSum(lh, la, (h, a) => {
+      const res = side === 'home' ? h > a : side === 'draw' ? h === a : a > h;
+      const t = h + a;
+      const dirOk = over ? t > L : t < L; // integer-line push cells excluded (consistent with OU)
+      return (res && dirOk) ? 1 : 0;
+    });
+  }
+  if (fam === 'DGGB') {
+    const mm = /^(home\/draw|home\/away|draw\/away)\s*&\s*(yes|no)$/i.exec(desc);
+    if (!mm) return null;
+    const dc = mm[1].toLowerCase(), needGG = mm[2].toLowerCase() === 'yes';
+    const covers = (h, a) => dc === 'home/draw' ? h >= a : dc === 'home/away' ? h !== a : a >= h;
+    return matrixSum(lh, la, (h, a) => (covers(h, a) && ((h > 0 && a > 0) === needGG)) ? 1 : 0);
+  }
+  if (fam === 'DOU') {
+    const L = lineOf(m);
+    const mm = /^(home\/draw|home\/away|draw\/away)\s*&\s*(over|under)/i.exec(desc);
+    if (L == null || !mm) return null;
+    const dc = mm[1].toLowerCase(), over = mm[2].toLowerCase() === 'over';
+    const covers = (h, a) => dc === 'home/draw' ? h >= a : dc === 'home/away' ? h !== a : a >= h;
+    return matrixSum(lh, la, (h, a) => {
+      const t = h + a;
+      const dirOk = over ? t > L : t < L;
+      return (covers(h, a) && dirOk) ? 1 : 0;
+    });
+  }
+  if (fam === 'OROU') {
+    const L = lineOf(m);
+    const tm = /^(home team|draw|away)\s+or\s+(over|under)/i.exec(m.desc);
+    if (L == null || !tm) return null;
+    const term = tm[1].toLowerCase(), over = tm[2].toLowerCase() === 'over';
+    const p = matrixSum(lh, la, (h, a) => {
+      const t = term === 'home team' ? h > a : term === 'draw' ? h === a : a > h;
+      const tot = h + a;
+      return (t || (over ? tot > L : tot < L)) ? 1 : 0;
+    });
+    return /^yes/i.test(desc) ? p : 1 - p;
+  }
+  if (fam === 'ORGG') {
+    const tm = /^(home team|draw|away)\s+or\s*gg$/i.exec(m.desc);
+    if (!tm) return null;
+    const term = tm[1].toLowerCase();
+    const p = matrixSum(lh, la, (h, a) => {
+      const t = term === 'home team' ? h > a : term === 'draw' ? h === a : a > h;
+      return (t || (h > 0 && a > 0)) ? 1 : 0;
+    });
+    return /^yes/i.test(desc) ? p : 1 - p;
+  }
+  // ---- corners & cards: need stats lambdas attached to fit (ev.stats) ----
+  const st = fit.st;
+  if (fam === 'CORNU') {
+    const L = lineOf(m);
+    if (L == null || !st) return null;
+    return /^over/i.test(desc) ? totalOver(st.cH, st.cA, L) : totalUnder(st.cH, st.cA, L);
+  }
+  if (fam === 'CORN1X2') {
+    if (!st) return null;
+    return matrixSum(st.cH, st.cA, (h, a) => {
+      if (/^home$/i.test(desc)) return h > a ? 1 : 0;
+      if (/^draw$/i.test(desc)) return h === a ? 1 : 0;
+      return a > h ? 1 : 0;
+    });
+  }
+  if (fam === 'CARDS') {
+    if (!st) return null;
+    const min = parseInt(desc, 10);
+    if (!Number.isFinite(min)) return null;
+    return matrixSum(st.kH, st.kA, (h, a) => h + a >= min ? 1 : 0);
   }
   return null;
 }
