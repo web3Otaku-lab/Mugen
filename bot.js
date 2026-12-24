@@ -638,8 +638,10 @@ async function onBuild(rawArgs, chatId, tg) {
   }
   if (!cooldown(chatId)) return;
   await tg.typing(chatId);
+  const say = (m) => tg.sendMessage(chatId, m).catch(() => {});
 
   try {
+    await say('📅 Fetching upcoming matches on SportyBet…');
     const events = await getEvents(REGION);
 
     // date window: today / tomorrow / tonight (until 02:00) / week (7 days)
@@ -656,16 +658,26 @@ async function onBuild(rawArgs, chatId, tg) {
       }
     }
 
+    await say(`📅 ${pool.length} match${pool.length === 1 ? '' : 'es'} in window${win ? ` (${win})` : ''} · 📊 stats attached: ${pool.filter((e) => e.stats).length} · 🎯 scoring markets…`);
     const cands = model.buildCandidates(pool);
     if (!cands.length) {
       return tg.sendMessage(chatId, `No suitable fixtures found${win ? ` for ${win}` : ''} — try${win ? ' a different window or' : ''} again later.`);
     }
 
+    await say(`🎯 ${cands.length} qualified pick${cands.length === 1 ? '' : 's'} — 🏗️ building slip…`);
     // compose to target: one pick per match, market-family variety,
     // tournament spread, closest landing above the target
     // (count mode: target=Infinity, cap=nGames → exactly N best games)
     const { chosen, product, reached } = model.composeToTarget(cands, target, countMode ? nGames : maxLegs || MAX_LEGS);
     if (!chosen.length) return tg.sendMessage(chatId, 'Could not compose a slip from current fixtures.');
+
+    // transparency: name the strongest qualified picks the composer walked
+    // past (target builds only — count mode asks for exactly N by design)
+    const chosenKeys = new Set(chosen.map((c) => `${c.ev.eventId}|${c.p.marketId}|${c.p.outcomeId}`));
+    const leftOut = countMode ? [] : cands
+      .filter((c) => !chosenKeys.has(`${c.ev.eventId}|${c.p.marketId}|${c.p.outcomeId}`))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 2);
 
     const noEdgeNote = cands[0].score <= 0.005;
 
@@ -740,7 +752,10 @@ async function onBuild(rawArgs, chatId, tg) {
     const header = countMode
       ? `🎲 <b>MUGEN build</b> — ${chosen.length}${chosen.length === nGames ? '' : `/${nGames}`} games${win ? ` · ${win}` : ''}${chosen.length < nGames ? ' ⚠️ not enough qualified games in this window' : ''}\n${span}${note}\n`
       : `🤖 <b>MUGEN build</b> — target ≥ ${target}${win ? ` · ${win}` : ''}\n${span}${note}${best}\n`;
-    await tg.sendMessage(chatId, header + text, keyboard ? { reply_markup: keyboard } : {});
+    const leftLine = leftOut.length
+      ? '\n' + leftOut.map((c) => `🔎 Left out: ${esc(c.ev.homeTeamName)} vs ${esc(c.ev.awayTeamName)} — ${esc(c.p.marketDesc)} · ${esc(c.p.outcomeDesc)} @${round2(c.p.odds)}`).join('\n')
+      : '';
+    await tg.sendMessage(chatId, header + text + leftLine, keyboard ? { reply_markup: keyboard } : {});
   } catch (err) {
     console.error('build failed:', err.message);
     await tg.sendMessage(chatId, `⚠️ ${esc(err.friendly || err.message)}`);
