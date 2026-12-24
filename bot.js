@@ -129,32 +129,41 @@ function windowRange(win, now = Date.now()) {
 const WIN_WORDS = ['today', 'tomorrow', 'tonight', 'week'];
 
 // ---------- messages ----------
-const HELP = `🧠 <b>MUGEN</b> — your personal slip assistant
+const HELP = `🧠 <b>MUGEN</b> — your personal slip builder for SportyBet
 
-<b>Build slips</b>
+<b>Start here</b>
+<code>/build 10 games today</code> — ten researched value games
+<code>/build 50</code> — a slip around 50 combined odds
+paste a booking code (one or several) — every leg listed with the math
+send a screenshot — I read the slip
+
+<b>Build from your own games</b>
 Send text (or <code>/slip</code>):
 <code>Inter win
 Inter vs Lazio over 2.5
 Aston Villa btts yes</code>
-<code>/build 1000</code> — slip with combined odds ≥ target
-<code>/build 50 today</code> · <code>/build 100 tomorrow</code> · <code>/build 20 tonight</code> · <code>/build 300 week</code> — only games in that window
-<code>/build 10 games</code> — N best games instead of an odds target (add a window: <code>/build 10 games today</code>)
+windows: <code>/build 100 tomorrow</code> · <code>/build 20 tonight</code> · <code>/build 300 week</code>
+cap legs: <code>/build 50 8</code>
 
-<b>Surgery on existing codes</b>
-<code>/code ABC123</code> — inspect a booking code
-<code>/merge ABC123 DEF456</code> — combine slips
+<b>Code surgery</b>
+<code>/code ABC123</code> — inspect a code (legs, odds, combined)
+<code>/keep ABC123</code> + match list — rebuild keeping only the matches you name
+<code>/merge ABC123 DEF456</code> — combine codes
 <code>/cut ABC123 2 5</code> — drop legs #2 and #5
 <code>/swap ABC123</code> — score every leg, replace the worst one (shows the math)
 
 <b>Brain</b>
 <code>/stats</code> — model health, market margins, today's best edges
 <code>/ask question</code> — ask the AI about edges, odds, your tickets
-<code>/track</code> — results feed: every booked code is auto-tracked → hit-rate, P/L, calibration when matches finish
+<code>/track</code> — every booked code auto-tracked → hit-rate, P/L, calibration
 
-<b>Vision</b>
-📸 send a screenshot of any slip — I read the legs, score them, and can book them
+<b>Screenshots</b>
+📸 send a photo of any slip — I read the legs, score them, and can book them
 
-<b>Other</b>
+<b>Tips</b>
+• every build leg shows market · outcome plus model vs board math
+• auto-builds only take legs the model rates ≥55% — no lottery tickets
+• one pick per game, always
 <code>/status</code> — engine health
 
 Supported in text slips: wins · over/under · double chance · draw · draw-no-bet · btts · handicap · correct score · winning margin · clean sheet · team totals · exactly N goals · goal range · corners · cards
@@ -606,6 +615,139 @@ async function onCut(rawArgs, chatId, tg) {
   } catch (err) {
     console.error('cut failed:', err.message);
     await tg.sendMessage(chatId, `⚠️ ${esc(err.friendly || err.message)}`);
+  }
+}
+
+// ============================================================
+//  /keep — rebuild a code keeping only the matches you name
+//  (paste the match list under the command, one per line)
+// ============================================================
+function normName(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function parseKeepList(listText) {
+  const entries = [];
+  let cur = null;
+  for (const raw of String(listText || '').split(/\n+/)) {
+    let line = raw.trim();
+    if (!line) continue;
+    line = line.replace(/^[0-9][️⃣.)\-\s]*/, '').replace(/^[🎯📄📅📊✅⚡→]+\s*/, '');
+    if (!line) continue;
+    const m = line.match(/^(.+?)\s+vs\s+(.+)$/i);
+    if (m && m[1].trim().length >= 3 && m[2].trim().length >= 2 && !/@\d/.test(m[1])) {
+      const away = m[2]
+        .replace(/\s*[·\-–—]\s*\d{1,2}[:.]\d{2}.*$/, '') // " · 9:00 pm"
+        .replace(/\s+[·\-–—]\s+.*$/, '')                  // " · League" / " - context"
+        .replace(/\s+@\d[\d.]*.*$/, '')                   // " @1.47"
+        .trim();
+      cur = { home: m[1].trim(), away, hint: '' };
+      if (away) entries.push(cur);
+      continue;
+    }
+    // pick lines ("🎯 … @1.47" or "→ …") attach to the match above
+    if (cur && (/@\d/.test(line) || /^[→🎯]/.test(line))) {
+      cur.hint = line.replace(/^[→🎯]\s*/, '').replace(/@\d[\d.]*/g, '').replace(/\s+/g, ' ').trim();
+    }
+  }
+  return entries.filter((e) => e.home && e.away);
+}
+
+function matchKeepEntries(pairs, entries) {
+  const keepIdx = new Set();
+  const unmatched = [];
+  const same = (x, y) => x === y || (x.length >= 4 && y.length >= 4 && (x.includes(y) || y.includes(x)));
+  const STOP = new Set(['the', 'and', 'for', 'with', 'fc', 'sc', 'cf']);
+  for (const en of entries) {
+    const nh = normName(en.home);
+    const na = normName(en.away);
+    let hits = [];
+    pairs.forEach((p, i) => {
+      if (!p.ev) return;
+      if (same(normName(p.ev.homeTeamName), nh) && same(normName(p.ev.awayTeamName), na)) hits.push(i);
+    });
+    if (!hits.length) { unmatched.push(`${en.home} vs ${en.away}`); continue; }
+    if (en.hint) {
+      const toks = en.hint.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 2 && !STOP.has(t));
+      const scoreOf = (i) => {
+        const p = pairs[i];
+        const hay = `${(p.outc && p.outc.desc) || ''} ${(p.mkt && p.mkt.desc) || ''}`.toLowerCase();
+        return toks.filter((t) => hay.includes(t)).length;
+      };
+      const scored = hits.map((i) => ({ i, s: scoreOf(i) })).sort((a, b) => b.s - a.s);
+      // a real pick hint → keep only the best-matching legs; a shorthand the
+      // model can't read (e.g. "12") falls back to all legs of that match
+      if (scored[0].s > 0) hits = scored.filter((x) => x.s === scored[0].s).map((x) => x.i);
+    }
+    hits.forEach((i) => keepIdx.add(i));
+  }
+  return { keepIdx, unmatched };
+}
+
+async function onKeep(rawArgs, chatId, tg) {
+  const text = String(rawArgs || '').trim();
+  const m = text.match(/^([A-Za-z0-9]{6})\b([\s\S]*)$/);
+  const usage = 'Usage: <code>/keep ABC123</code> then your match list underneath, e.g.\n<code>/keep ABC123\nAston Villa vs PSG\nBarcelona vs Man City</code>\nAdd the pick line too when a match has several legs in the code.';
+  if (!m || !m[2].trim()) return tg.sendMessage(chatId, usage, { parse_mode: 'HTML' });
+  const code = m[1].toUpperCase();
+  const listText = m[2].trim();
+  if (!cooldown(chatId)) return;
+  await tg.typing(chatId);
+
+  try {
+    const data = await readBooking(code, { region: REGION });
+    const pairs = legPairs(data);
+    if (!pairs.length) return tg.sendMessage(chatId, 'That code has no legs.');
+    const entries = parseKeepList(listText);
+    if (!entries.length) {
+      return tg.sendMessage(chatId, 'I couldn\'t find any "Team vs Team" lines in your list — paste them one per line under the command.');
+    }
+    const { keepIdx, unmatched } = matchKeepEntries(pairs, entries);
+    if (!keepIdx.size) {
+      return tg.sendMessage(chatId, `None of those matches are in <code>${esc(code)}</code> — check the names against <code>/code ${esc(code)}</code>.`, { parse_mode: 'HTML' });
+    }
+    const keptPairs = pairs.filter((_, i) => keepIdx.has(i));
+    const sels = keptPairs.map((p) => p.sel);
+    await gateBooking();
+    const fresh = await createBooking(sels, { region: REGION });
+    if (!fresh.shareCode) throw new Error('No booking code returned.');
+    const dropped = pairs.length - sels.length;
+    const notes = [
+      `kept ${sels.length} of ${pairs.length} legs from ${code}${unmatched.length ? ` · ⚠️ not in code: ${unmatched.join('; ')}` : ''}`,
+      ...(dropped ? [`dropped ${dropped} leg${dropped === 1 ? '' : 's'}`] : []),
+    ];
+    await sendBooked(chatId, tg, fresh, sels.length, null, notes);
+  } catch (err) {
+    console.error('keep failed:', err.message);
+    await tg.sendMessage(chatId, `⚠️ ${esc(err.friendly || err.message)}`);
+  }
+}
+
+// ============================================================
+//  bare booking code(s) pasted alone — "XNFBFF" or a whole batch
+// ============================================================
+async function onBareCodes(tokens, chatId, tg) {
+  const uniq = [...new Set(tokens.map((t) => t.toUpperCase()))];
+  if (!cooldown(chatId)) return;
+  await tg.typing(chatId);
+  const ok = [];
+  const failed = [];
+  for (const code of uniq) {
+    try {
+      ok.push({ code, data: await readBooking(code, { region: REGION }) });
+    } catch (e) {
+      failed.push(code);
+    }
+  }
+  for (const { code, data } of ok) {
+    await tg.sendMessage(chatId, describeCode(data, code));
+  }
+  if (failed.length && !ok.length) {
+    // not booking codes after all — treat as slip text (a6-letter word, etc.)
+    return onSlip(tokens.join(' '), chatId, tg, true);
+  }
+  if (failed.length) {
+    await tg.sendMessage(chatId, `⚠️ couldn't read: ${failed.join(', ')}`);
   }
 }
 
@@ -1082,6 +1224,8 @@ async function handleUpdate(u, tg) {
         return onMerge(args, chatId, tg);
       case '/cut':
         return onCut(args, chatId, tg);
+      case '/keep':
+        return onKeep(args, chatId, tg);
       case '/build':
         return onBuild(args, chatId, tg);
       case '/swap':
@@ -1093,6 +1237,12 @@ async function handleUpdate(u, tg) {
       default:
         return tg.sendMessage(chatId, 'Unknown command — try /help');
     }
+  }
+
+  // bare booking code(s) pasted alone — "XNFBFF" or a whole batch of them
+  const bareToks = text.split(/\s+/);
+  if (bareToks.length <= 20 && bareToks.every((t) => /^[A-Z0-9]{6}$/i.test(t))) {
+    return onBareCodes(bareToks, chatId, tg);
   }
 
   // plain text = build a slip

@@ -695,7 +695,10 @@ function buildCandidates(events) {
       // keep anchors (fair by construction), drop derived "edges"
       if (p.family !== 'ANCHOR' && extremeTension) continue;
       if (p.odds < 1.3 || p.odds > 7) continue; // sane band
-      if (p.modelP < 0.12) continue;             // no pure lotteries
+      // auto-builds need legs that actually come through: every leg must be
+      // a model favorite (≥55%) — kills20%-model longshots that inflate
+      // combined odds and sink the ticket (lottery floor was0.12)
+      if (p.modelP < 0.55) continue;
       if (p.family !== 'ANCHOR' && (p.modelP > 0.94 || p.fairP > 0.97)) continue;
       // non-anchor picks must be positive EV in the model's own eyes
       if (p.family !== 'ANCHOR' && p.evPct <= 0) continue;

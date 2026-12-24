@@ -11,6 +11,8 @@ and scores everything with a goals model. **It prepares — you place the bet.**
 | `/code ABC123` | Inspect any booking code: legs, odds, combined, expiry |
 | `/merge ABC123 DEF456` | Combine codes into one (dedupes exact repeats) |
 | `/cut ABC123 2 5` | Drop legs #2 and #5 → new code |
+| `/keep ABC123` + match list | Rebuild a code keeping only the matches you name (list goes under the command, one per line) |
+| paste a booking code | Read it instantly — one code or a whole batch pasted alone |
 | `/swap ABC123` | Score every leg, replace the worst one — shows the math |
 | `/build 1000` | Generate a slip with combined odds ≥ target |
 | `/build 10 games [window]` | N best games instead of an odds target (one pick per game, value-ranked) |
@@ -26,7 +28,7 @@ Supported picks (text slips): team wins · over/under · double chance (1x, x2, 
 
 Build-only markets (come through /build automatically): odd/even · O/U & BTTS combo · teams-to-score · win-to-nil · team odd/even · 1X2 & GG · 1X2 & O/U · DC & GG · DC & O/U · team-or-O/U · team-or-GG · corners 1X2
 
-Confidence gate: /build auto-composes only high-confidence families. Correct score, winning margin, exact goals and goal range are text-slip picks (never auto-composed) — scoreline edges from a1X2-only model are overconfidence, not research. SRL/virtual leagues are excluded from builds too.
+Confidence gate: /build auto-composes only high-confidence families. Correct score, winning margin, exact goals and goal range are text-slip picks (never auto-composed) — scoreline edges from a1X2-only model are overconfidence, not research. SRL/virtual leagues are excluded from builds too. Auto-builds also require every leg to be a model favorite (≥55%) — no lottery legs in accumulators.
 
 ## The math brain (`model.js`)
 
