@@ -475,33 +475,53 @@ function tourName(ev) {
   return (ev && ev.sport && ev.sport.category && ev.sport.category.tournament && ev.sport.category.tournament.name) || null;
 }
 
-function describeCode(data, code) {
+// full leg list as self-contained atoms (header, one block per leg, tip),
+// then packed into messages under Telegram's limit — a39-leg code goes out
+// complete across several messages instead of truncating at18
+function describeCodeAtoms(data, code) {
   const pairs = legPairs(data);
   const combined = combinedFrom(pairs);
-  const lines = [];
-  lines.push(`🔍 <b>Code <code>${esc(code)}</code></b> — ${pairs.length} leg${pairs.length === 1 ? '' : 's'}${combined ? ` · combined <b>${combined}</b>` : ''}`);
-  if (data.deadline) lines.push(`expires ${fmtKick(data.deadline)}`);
+  const atoms = [];
+  let head = `🔍 <b>Code <code>${esc(code)}</code></b> — ${pairs.length} leg${pairs.length === 1 ? '' : 's'}${combined ? ` · combined <b>${combined}</b>` : ''}`;
+  if (data.deadline) head += `\nexpires ${fmtKick(data.deadline)}`;
   const un = data.unavailableOutcomes || [];
-  if (un.length) lines.push(`⚠️ ${un.length} selection(s) currently unavailable`);
-  lines.push('');
+  if (un.length) head += `\n⚠️ ${un.length} selection(s) currently unavailable`;
+  atoms.push(head);
 
-  pairs.slice(0, 18).forEach(({ ev, mkt, outc }, i) => {
+  pairs.forEach(({ ev, mkt, outc }, i) => {
     const teams = ev ? `<b>${esc(ev.homeTeamName)} vs ${esc(ev.awayTeamName)}</b>` : '<b>?</b>';
     const tour = tourName(ev);
     const kick = ev ? ` · ${fmtKick(ev.estimateStartTime)}` : '';
     const pick = mkt && outc ? `${esc(outc.desc)} (${esc(mkt.desc)})` : '';
     const odds = outc && outc.odds ? ` @${outc.odds}` : '';
-    lines.push(`${num(i)} ${teams}`);
-    if (tour || kick) lines.push(`<i>${esc(tour || '')}${esc(kick)}</i>`);
-    if (pick) lines.push(`→ ${pick}${odds}`);
-    lines.push('');
+    const block = [`${num(i)} ${teams}`];
+    if (tour || kick) block.push(`<i>${esc(tour || '')}${esc(kick)}</i>`);
+    if (pick) block.push(`→ ${pick}${odds}`);
+    atoms.push(block.join('\n'));
   });
-  if (pairs.length > 18) lines.push(`… +${pairs.length - 18} more legs`);
 
-  lines.push(`💡 <code>/merge A B</code> · <code>/cut ${esc(code)} 2</code> · <code>/swap ${esc(code)}</code> · <code>/build 1000</code>`);
-  let text = lines.join('\n');
-  if (text.length > MAX_MSG) text = text.slice(0, MAX_MSG - 20) + '\n…';
-  return text;
+  atoms.push(`💡 <code>/merge A B</code> · <code>/cut ${esc(code)} 2</code> · <code>/swap ${esc(code)}</code> · <code>/build 1000</code>`);
+  return atoms;
+}
+
+function packAtoms(atoms) {
+  const msgs = [];
+  let cur = '';
+  for (const a of atoms) {
+    const next = cur ? `${cur}\n\n${a}` : a;
+    if (next.length > MAX_MSG && cur) { msgs.push(cur); cur = a; } else cur = next;
+  }
+  if (cur) msgs.push(cur);
+  return msgs;
+}
+
+async function sendCodeList(chatId, tg, data, code) {
+  const msgs = packAtoms(describeCodeAtoms(data, code));
+  for (let i = 0; i < msgs.length; i++) {
+    if (i) await tg.typing(chatId);
+    await tg.sendMessage(chatId, msgs[i]);
+  }
+  return msgs.length;
 }
 
 async function onCode(rawArgs, chatId, tg) {
@@ -511,7 +531,7 @@ async function onCode(rawArgs, chatId, tg) {
   await tg.typing(chatId);
   try {
     const data = await readBooking(code, { region: REGION });
-    await tg.sendMessage(chatId, describeCode(data, code.toUpperCase()));
+    await sendCodeList(chatId, tg, data, code.toUpperCase());
   } catch (err) {
     await tg.sendMessage(chatId, `⚠️ ${esc(err.friendly || err.message)}`);
   }
@@ -740,7 +760,7 @@ async function onBareCodes(tokens, chatId, tg) {
     }
   }
   for (const { code, data } of ok) {
-    await tg.sendMessage(chatId, describeCode(data, code));
+    await sendCodeList(chatId, tg, data, code);
   }
   if (failed.length && !ok.length) {
     // not booking codes after all — treat as slip text (a6-letter word, etc.)
