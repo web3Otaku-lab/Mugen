@@ -676,7 +676,10 @@ const REL_TENSION_GATE = 0.1; // |event bias − board median| beyond this = mod
 // board's1X2 — Poisson-vs-book gaps on26-way score markets are
 // overconfidence artifacts, not researched edges. They stay fully
 // available via text slips (user's choice), never auto-composed.
-const BUILD_EXCLUDED = new Set(['CS', 'WM', 'EXACT', 'RANGE']);
+// CARDS too: ladder outcomes (3+/4+/…) plus fat-tail count math produce
+// fake +EV on long steps — text-slip only; settlement comes from real
+// counts via the stats feed either way.
+const BUILD_EXCLUDED = new Set(['CS', 'WM', 'EXACT', 'RANGE', 'CARDS']);
 
 function buildCandidates(events) {
   const cands = [];
@@ -696,7 +699,10 @@ function buildCandidates(events) {
       if (p.family !== 'ANCHOR' && (p.modelP > 0.94 || p.fairP > 0.97)) continue;
       // non-anchor picks must be positive EV in the model's own eyes
       if (p.family !== 'ANCHOR' && p.evPct <= 0) continue;
-      cands.push({ ev, p, score: p.edgeAdj });
+      // Cards use ladder outcomes (3+/4+/5+) whose normalized "fair" inflates
+      // edge — rank those by real EV instead so they don't top the list
+      const score = p.family === 'CARDS' ? p.evPct : p.edgeAdj;
+      cands.push({ ev, p, score });
     }
   }
   // best value first; tie → higher conviction → longer odds (fewer legs)

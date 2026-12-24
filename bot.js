@@ -674,7 +674,7 @@ async function onBuild(rawArgs, chatId, tg) {
     const MARKET_PREFIX = {
       16: 'Asian handicap', 29: 'BTTS', 45: 'Correct score', 15: 'Winning margin',
       31: 'Home clean sheet', 32: 'Away clean sheet',
-      19: 'Team total', 20: 'Team total', 21: 'Exact goals', 25: 'Goal range',
+      19: 'Home team total', 20: 'Away team total', 21: 'Exact goals', 25: 'Goal range',
       30: 'Teams to score', 27: 'Home odd/even', 28: 'Away odd/even',
       33: 'Win to nil', 34: 'Win to nil',
       35: '1X2 & BTTS', 37: '1X2 & O/U', 546: 'Double chance & BTTS', 547: 'Double chance & O/U',
@@ -692,6 +692,10 @@ async function onBuild(rawArgs, chatId, tg) {
         if (/^home$/i.test(p.outcomeDesc)) pickLabel = `${ev.homeTeamName} to win`;
         else if (/^away$/i.test(p.outcomeDesc)) pickLabel = `${ev.awayTeamName} to win`;
         else pickLabel = p.outcomeDesc; // Draw, Home or Draw, etc.
+      } else if (['854', '855', '856', '857', '858', '859', '860', '861', '862'].includes(String(p.marketId))) {
+        // "Home Team or Over 2.5 · Yes" — the term lives in the market desc,
+        // outcome alone (Yes/No) would be unreadable
+        pickLabel = `${p.marketDesc} · ${p.outcomeDesc}`;
       } else {
         const pref = MARKET_PREFIX[String(p.marketId)];
         pickLabel = pref ? `${pref} · ${p.outcomeDesc}` : p.outcomeDesc;
